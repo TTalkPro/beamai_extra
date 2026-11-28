@@ -1,5 +1,26 @@
 # Changelog
 
+## [2.2.0] - 2026-11-29
+
+### Added
+
+- 升级 MCP 运行时到 `2026-07-28` modern era，并默认启用最新协议行为；
+  legacy `2025-11-25` 通过 `protocol_mode => legacy` 显式保留。
+- 新增无 initialize/session 的 per-request 协议核心、`server/discover`、
+  标准 modern HTTP 头与无状态 Streamable HTTP。
+- 新增 MRTR request state、`subscriptions/listen` SSE 订阅、可缓存结果、
+  确定性列表，以及 tasks / skills 扩展协商。
+- 新增 SEP-2243 `Mcp-Param-*` 工具参数头 schema 扫描、编解码与校验。
+- 新增请求级 `_meta.io.modelcontextprotocol/logLevel` 解析与日志过滤器，
+  并透传到 tool / MRTR handler 上下文。
+
+### Fixed
+
+- `Mcp-Param-*` 缺失、不匹配或编码非法时返回 `HTTP 400` 和 JSON-RPC `-32020`；
+  工具参数头 schema 非法时返回 `-32602`。
+- 订阅连接终止时同步执行确定性清理；legacy HTTP 回归套件显式选择 legacy，
+  不受 modern-first 默认行为影响。
+
 ## [2.1.1] - 2026-10-27
 
 ### Fixed
