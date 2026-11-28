@@ -82,13 +82,24 @@ init(Req, Config) ->
 
 %% @private 根据模式处理请求
 handle_by_mode(<<"POST">>, streamable_http, Req, Config) ->
-    handle_streamable_http(Req, Config);
+    case beamai_mcp_protocol:is_modern_mode(Config) of
+        true -> handle_modern_http(Req, Config);
+        false -> handle_streamable_http(Req, Config)
+    end;
 handle_by_mode(<<"DELETE">>, streamable_http, Req, Config) ->
-    handle_session_delete(Req, Config);
+    case beamai_mcp_protocol:is_modern_mode(Config) of
+        true -> method_not_allowed(<<"DELETE">>, <<"POST, OPTIONS">>, Req);
+        false -> handle_session_delete(Req, Config)
+    end;
 handle_by_mode(<<"POST">>, sse_message, Req, Config) ->
     handle_sse_message(Req, Config);
 handle_by_mode(<<"GET">>, sse_init, Req, Config) ->
     handle_sse_init(Req, Config);
+handle_by_mode(<<"GET">>, streamable_http, Req, Config) ->
+    case beamai_mcp_protocol:is_modern_mode(Config) of
+        true -> method_not_allowed(<<"GET">>, <<"POST, OPTIONS">>, Req);
+        false -> handle_by_mode(<<"GET">>, unsupported_mode, Req, Config)
+    end;
 handle_by_mode(<<"OPTIONS">>, _, Req, Config) ->
     handle_options(Req, Config);
 handle_by_mode(Method, Mode, Req, _Config) ->
@@ -138,6 +149,264 @@ handle_streamable_http(Req, Config) ->
                     {ok, Req3, undefined}
             end
     end.
+
+%% @private Modern 2026 requests are stateless and never consult session
+%% registries. A server is built from the immutable route config for this POST;
+%% dynamic primitives must live in a host-owned registry shared by factories.
+handle_modern_http(Req, Config) ->
+    {ok, Body, Req2} = cowboy_req:read_body(Req),
+    Headers = maps:to_list(cowboy_req:headers(Req2)),
+    case body_target(Body) of
+        {ok, Method, Id, Name, Arguments} ->
+            case beamai_mcp_protocol:validate_modern_headers(
+                Headers, Method, Name) of
+                ok ->
+                    case validate_tool_param_headers(
+                           Config, Method, Name, Arguments, Headers) of
+                        ok ->
+                            case Method of
+                                ?MCP_METHOD_SUBSCRIPTIONS_LISTEN ->
+                                    handle_modern_subscription(
+                                        Id, Body, Req2, Config);
+                                _ ->
+                                    dispatch_modern(Body, Req2, Config)
+                            end;
+                        {error, SchemaReason} when is_atom(SchemaReason) ->
+                            Error = beamai_mcp_protocol:modern_error(
+                                Id, ?MCP_ERROR_INVALID_PARAMS,
+                                <<"Invalid x-mcp-header tool schema">>, null),
+                            reply_json(400, encode_error(Error), Req2);
+                        {error, {Kind, Header}} ->
+                            Error = beamai_mcp_protocol:modern_error(
+                                Id, ?MCP_ERROR_HEADER_MISMATCH,
+                                <<"Header/body mismatch">>,
+                                #{<<"mismatch">> => #{
+                                    <<"header">> => Header,
+                                    <<"kind">> => atom_to_binary(Kind, utf8)}}),
+                            reply_json(400, encode_error(Error), Req2)
+                    end;
+                {error, missing_protocol_version} ->
+                    modern_header_error(Id, <<"Missing MCP-Protocol-Version">>, Req2);
+                {error, missing_method_header} ->
+                    modern_header_error(Id, <<"Missing Mcp-Method">>, Req2);
+                {error, missing_name_header} ->
+                    modern_header_error(Id, <<"Missing Mcp-Name">>, Req2);
+                {error, header_mismatch, Value} ->
+                    modern_header_error(
+                        Id, <<"Header/body mismatch">>,
+                        #{<<"headerValue">> => Value}, Req2);
+                {error, unsupported_protocol_version, Version} ->
+                    Error = beamai_mcp_protocol:modern_error(
+                        Id, unsupported_protocol_version,
+                        <<"Unsupported protocol version">>,
+                        #{<<"received">> => Version,
+                          <<"supported">> => ?MCP_MODERN_SUPPORTED_VERSIONS}),
+                    reply_json(400, encode_error(Error), Req2)
+            end;
+        {error, Id} ->
+            reply_json(400, beamai_mcp_jsonrpc:parse_error(Id), Req2)
+    end.
+
+%% @private SEP-2243 headers can only be validated with the named tool schema.
+validate_tool_param_headers(_Config, _Method, undefined, _Arguments,
+                            _Headers) ->
+    ok;
+validate_tool_param_headers(Config, <<"tools/call">>, Name, Arguments,
+                            Headers) ->
+    case find_tool(Config, Name) of
+        {ok, Schema} ->
+            beamai_mcp_param_headers:validate(Schema, Arguments, Headers);
+        error ->
+            %% Unknown tools remain the server's tool-specific error surface.
+            ok
+    end;
+validate_tool_param_headers(_Config, _Method, _Name, _Arguments, _Headers) ->
+    ok.
+
+find_tool(Config, Name) ->
+    Tools = maps:get(tools, Config, []),
+    find_tool_schema(Tools, Name).
+
+find_tool_schema([#mcp_tool{name = Name, input_schema = Schema} | _], Name) ->
+    {ok, Schema};
+find_tool_schema([#mcp_tool{} | Rest], Name) ->
+    find_tool_schema(Rest, Name);
+find_tool_schema([#{<<"name">> := Name, <<"inputSchema">> := Schema} | _],
+                 Name) ->
+    {ok, Schema};
+find_tool_schema([_ | Rest], Name) ->
+    find_tool_schema(Rest, Name);
+find_tool_schema([], _Name) ->
+    error.
+
+%% @private subscriptions/listen is the stateless-era exception: the POST
+%% response remains open as SSE, while the registry monitors this Cowboy loop.
+handle_modern_subscription(Id, Body, Req, Config) ->
+    case subscription_request(Body) of
+        {ok, Filters} ->
+            case maps:get(subscription_registry, Config, undefined) of
+                Registry when is_pid(Registry) ->
+                    SubscriptionId = beamai_mcp_types:new_session_id(),
+                    ServerInfo = maps:get(server_info, Config, #{}),
+                    Result = beamai_mcp_protocol:complete_result(
+                        #{<<"subscriptionId">> => SubscriptionId},
+                        ServerInfo, Id),
+                    Initial = beamai_mcp_jsonrpc:encode_response(Id, Result),
+                    Headers = #{
+                        <<"content-type">> => <<"text/event-stream">>,
+                        <<"cache-control">> => <<"no-cache">>,
+                        <<"connection">> => <<"keep-alive">>,
+                        <<"access-control-allow-origin">> => <<"*">>
+                    },
+                    Req2 = cowboy_req:stream_reply(200, Headers, Req),
+                    cowboy_req:stream_body(
+                        beamai_mcp_handler:format_sse_response(
+                            <<"response">>, Initial), nofin, Req2),
+                    ok = beamai_mcp_subscriptions:subscribe(
+                        Registry, SubscriptionId, self(), Filters),
+                    State = #modern_subscription_state{
+                        registry = Registry,
+                        subscription_id = SubscriptionId
+                    },
+                    {cowboy_loop, Req2, State};
+                _ ->
+                    Error = beamai_mcp_protocol:modern_error(
+                        Id, ?MCP_ERROR_INTERNAL,
+                        <<"Subscription registry is not configured">>, null),
+                    reply_json(500, encode_error(Error), Req)
+            end;
+        {error, missing_client_capability} ->
+            Error = beamai_mcp_protocol:modern_error(
+                Id, missing_client_capability,
+                <<"Client did not declare requested subscription capability">>,
+                null),
+            reply_json(400, encode_error(Error), Req);
+        {error, invalid_filter} ->
+            Error = beamai_mcp_jsonrpc:invalid_params(
+                Id, <<"Invalid subscriptions/listen filter">>),
+            reply_json(400, encode_error(Error), Req);
+        {error, invalid_envelope} ->
+            Error = beamai_mcp_jsonrpc:invalid_params(
+                Id, <<"Invalid modern protocol envelope">>),
+            reply_json(400, encode_error(Error), Req)
+    end.
+
+%% @private Validate the modern envelope and requested listen filters.
+subscription_request(Body) ->
+    case beamai_mcp_jsonrpc:decode(Body) of
+        {ok, Request} ->
+            case beamai_mcp_protocol:request_context(Request) of
+                {ok, Context} when is_map(Context) ->
+                    Params = maps:get(<<"params">>, Request, #{}),
+                    ClientCaps = maps:get(client_capabilities, Context, #{}),
+                    validate_subscription_filter(Params, ClientCaps);
+                _ ->
+                    {error, invalid_envelope}
+            end;
+        {error, _} ->
+            {error, invalid_filter}
+    end.
+
+validate_subscription_filter(Params, ClientCaps) ->
+    Filter = maps:get(<<"filter">>, Params, Params),
+    Allowed = [<<"toolsListChanged">>, <<"promptsListChanged">>,
+               <<"resourcesListChanged">>, <<"resourceSubscriptions">>],
+    Keys = maps:keys(Filter) -- Allowed,
+    case Keys =:= [] andalso has_requested_filter(Filter) of
+        true -> validate_filter_values(Filter, ClientCaps, Allowed);
+        false -> {error, invalid_filter}
+    end.
+
+has_requested_filter(Filter) ->
+    lists:any(fun(Key) -> maps:get(Key, Filter, false) =:= true end,
+              [<<"toolsListChanged">>, <<"promptsListChanged">>,
+               <<"resourcesListChanged">>, <<"resourceSubscriptions">>]).
+
+validate_filter_values(Filter, ClientCaps, [Key | Rest]) ->
+    case maps:get(Key, Filter, false) of
+        false ->
+            validate_filter_values(Filter, ClientCaps, Rest);
+        true when is_map_key(Key, ClientCaps) ->
+            validate_filter_values(Filter, ClientCaps, Rest);
+        Uris when Key =:= <<"resourceSubscriptions">>, is_list(Uris) ->
+            case is_map_key(Key, ClientCaps)
+                andalso lists:all(fun is_binary/1, Uris) of
+                true -> validate_filter_values(Filter, ClientCaps, Rest);
+                false -> {error, missing_client_capability}
+            end;
+        _ ->
+            {error, missing_client_capability}
+    end;
+validate_filter_values(_Filter, _ClientCaps, []) ->
+    {ok, maps:without([<<"_meta">>], _Filter)}.
+
+%% @private Build a fresh server per modern request; no session is returned.
+dispatch_modern(Body, Req, Config) ->
+    {ok, ServerPid} = beamai_mcp_server_sup:start_server(Config),
+    HandlerState = beamai_mcp_handler:init_with_server(ServerPid, Config),
+    Headers = maps:to_list(cowboy_req:headers(Req)),
+    {Type, Response, _NewState} =
+        beamai_mcp_handler:handle_post(Body, Headers, HandlerState),
+    try
+        reply_dispatched(Type, Response, undefined, Req)
+    after
+        catch beamai_mcp_server_sup:stop_server(ServerPid)
+    end.
+
+%% @private Extract only body fields needed for HTTP standard-header checks.
+body_target(Body) ->
+    try json:decode(Body) of
+        #{<<"method">> := Method} = Request when is_binary(Method) ->
+            Id = maps:get(<<"id">>, Request, null),
+            Params = maps:get(<<"params">>, Request, #{}),
+            Arguments = maps:get(<<"arguments">>, Params, #{}),
+            Name = case Method of
+                <<"tools/call">> -> named_value(Params, <<"name">>);
+                <<"prompts/get">> -> named_value(Params, <<"name">>);
+                <<"resources/read">> -> named_value(Params, <<"uri">>);
+                <<"tasks/get">> -> named_value(Params, <<"taskId">>);
+                <<"tasks/update">> -> named_value(Params, <<"taskId">>);
+                <<"tasks/cancel">> -> named_value(Params, <<"taskId">>);
+                _ -> undefined
+            end,
+            {ok, Method, Id, Name, Arguments};
+        #{<<"id">> := Id} ->
+            {error, Id};
+        _ ->
+            {error, null}
+    catch
+        _:_ -> {error, null}
+    end.
+
+named_value(Params, Key) ->
+    case maps:get(Key, Params, undefined) of
+        Value when is_binary(Value) -> Value;
+        _ -> undefined
+    end.
+
+modern_header_error(Id, Message, Req) ->
+    modern_header_error(Id, Message, null, Req).
+
+modern_header_error(Id, Message, Data, Req) ->
+    Error = beamai_mcp_protocol:modern_error(
+        Id, header_mismatch, Message, Data),
+    reply_json(400, encode_error(Error), Req).
+
+%% @private Custom errors are protocol maps at this boundary; encode once.
+encode_error(Error) when is_map(Error) ->
+    beamai_utils:encode_json(Error);
+encode_error(Error) ->
+    Error.
+
+method_not_allowed(Method, Allow, Req) ->
+    Req2 = cowboy_req:reply(405, #{
+        <<"content-type">> => <<"application/json">>,
+        <<"allow">> => Allow
+    }, beamai_utils:encode_json(#{
+        <<"error">> => <<"Method not allowed">>,
+        <<"method">> => Method
+    }), Req),
+    {ok, Req2, undefined}.
 
 %% @private initialize：起会话级 server，登记，响应头发 session id
 start_session(Body, Req, Config) ->
@@ -304,6 +573,11 @@ info({send_event, EventType, Data}, Req, State) ->
     cowboy_req:stream_body(iolist_to_binary(EventData), nofin, Req),
     {ok, Req, State};
 
+info({subscription_event, Event}, Req,
+     #modern_subscription_state{} = State) ->
+    cowboy_req:stream_body(iolist_to_binary(Event), nofin, Req),
+    {ok, Req, State};
+
 info(close, Req, State) ->
     %% registry 已负责停 server（stop_session_pids），这里只收流。
     {stop, Req, State};
@@ -312,6 +586,10 @@ info(_Info, Req, State) ->
     {ok, Req, State}.
 
 %% cowboy_loop 进程终止（客户端断连等）：registry 的 monitor 会摘掉会话并停 server
+terminate(_Reason, _Req, #modern_subscription_state{
+    registry = Registry, subscription_id = Id}) ->
+    catch beamai_mcp_subscriptions:unsubscribe(Registry, Id),
+    ok;
 terminate(_Reason, _Req, _State) ->
     ok.
 

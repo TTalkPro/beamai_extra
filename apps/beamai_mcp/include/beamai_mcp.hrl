@@ -15,6 +15,32 @@
 -define(MCP_PROTOCOL_VERSION, <<"2025-11-25">>).
 -define(MCP_SUPPORTED_VERSIONS, [<<"2025-11-25">>, <<"2025-03-26">>]).
 
+%% Modern (2026-07-28) protocol constants.
+-define(MCP_MODERN_PROTOCOL_VERSION, <<"2026-07-28">>).
+-define(MCP_MODERN_SUPPORTED_VERSIONS, [?MCP_MODERN_PROTOCOL_VERSION]).
+-define(MCP_META_PROTOCOL_VERSION,
+        <<"io.modelcontextprotocol/protocolVersion">>).
+-define(MCP_META_CLIENT_INFO,
+        <<"io.modelcontextprotocol/clientInfo">>).
+-define(MCP_META_CLIENT_CAPABILITIES,
+        <<"io.modelcontextprotocol/clientCapabilities">>).
+-define(MCP_META_LOG_LEVEL,
+        <<"io.modelcontextprotocol/logLevel">>).
+-define(MCP_META_SERVER_INFO,
+        <<"io.modelcontextprotocol/serverInfo">>).
+
+%% MCP logging levels (SEP-2577 request-scoped metadata).
+-define(MCP_LOG_LEVELS, [<<"debug">>, <<"info">>, <<"notice">>,
+                         <<"warning">>, <<"error">>, <<"critical">>,
+                         <<"alert">>, <<"emergency">>]).
+
+%% Modern subscriptions/listen Cowboy loop state. Kept here for adapter test
+%% hooks and other Cowboy-compatible transports that preserve cleanup order.
+-record(modern_subscription_state, {
+    registry :: pid(),
+    subscription_id :: binary()
+}).
+
 %%====================================================================
 %% 方法名
 %%====================================================================
@@ -22,6 +48,16 @@
 %% 生命周期
 -define(MCP_METHOD_INITIALIZE, <<"initialize">>).
 -define(MCP_METHOD_PING, <<"ping">>).
+-define(MCP_METHOD_SERVER_DISCOVER, <<"server/discover">>).
+-define(MCP_METHOD_SUBSCRIPTIONS_LISTEN, <<"subscriptions/listen">>).
+
+%% Official 2026 extensions implemented in this release.
+-define(MCP_EXTENSION_TASKS, <<"io.modelcontextprotocol/tasks">>).
+-define(MCP_EXTENSION_SKILLS, <<"io.modelcontextprotocol/skills">>).
+-define(MCP_METHOD_TASKS_GET, <<"tasks/get">>).
+-define(MCP_METHOD_TASKS_UPDATE, <<"tasks/update">>).
+-define(MCP_METHOD_TASKS_CANCEL, <<"tasks/cancel">>).
+-define(MCP_METHOD_SKILLS_LIST, <<"skills/list">>).
 
 %% Tools
 -define(MCP_METHOD_TOOLS_LIST, <<"tools/list">>).
@@ -72,6 +108,11 @@
 -define(MCP_ERROR_RESOURCE_NOT_FOUND, -32002).
 -define(MCP_ERROR_TOOL_NOT_FOUND, -32003).
 -define(MCP_ERROR_PROMPT_NOT_FOUND, -32004).
+
+%% Modern reserved error codes (2026-07-28).
+-define(MCP_ERROR_HEADER_MISMATCH, -32020).
+-define(MCP_ERROR_MISSING_CLIENT_CAPABILITY, -32021).
+-define(MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION, -32022).
 
 %%====================================================================
 %% 超时配置
@@ -129,19 +170,41 @@
     handler :: fun((map()) -> {ok, [map()]} | {error, term()})
 }).
 
+%% Task extension record (process-local durable by the configured backend).
+-record(mcp_task, {
+    id :: binary(),
+    status :: binary(),
+    poll_ms = 1000 :: pos_integer(),
+    ttl_ms = 300000 :: pos_integer(),
+    created_at :: integer(),
+    updated_at :: integer(),
+    result = undefined :: term()
+}).
+
+%% Skills extension catalog entry.
+-record(mcp_skill, {
+    name :: binary(),
+    uri :: binary(),
+    path :: binary(),
+    size :: non_neg_integer(),
+    sha256 :: binary()
+}).
+
 %% 服务器能力
 -record(mcp_server_capabilities, {
     tools = false :: boolean() | #{list_changed => boolean()},
     resources = false :: boolean() | #{subscribe => boolean(), list_changed => boolean()},
     prompts = false :: boolean() | #{list_changed => boolean()},
-    logging = false :: boolean()
+    logging = false :: boolean(),
+    extensions = #{} :: #{binary() => map()}
 }).
 
 %% 客户端能力
 -record(mcp_client_capabilities, {
     roots = false :: boolean() | #{list_changed => boolean()},
     sampling = false :: boolean(),
-    elicitation = false :: boolean()
+    elicitation = false :: boolean(),
+    extensions = #{} :: #{binary() => map()}
 }).
 
 %% 会话状态

@@ -47,6 +47,9 @@ setup() ->
             fun(_) -> not_a_tagged_tuple end)
     ],
     Config = #{tools => Tools,
+               %% This suite owns the pre-2026 session semantics, so keep its
+               %% route explicitly legacy now that runtime behavior is modern.
+               protocol_mode => legacy,
                server_info => #{<<"name">> => <<"test-server">>, <<"version">> => <<"1">>}},
     Dispatch = cowboy_router:compile([{'_', [{"/mcp", beamai_mcp_cowboy_handler, Config}]}]),
     {ok, _} = cowboy:start_clear(?LISTENER, [{port, 0}],
@@ -90,7 +93,8 @@ http_client_connects_and_lists_tools(Url) ->
         transport => http,
         url => unicode:characters_to_binary(Url),
         timeout => 5000,
-        init_timeout => 5000
+        init_timeout => 5000,
+        protocol_mode => legacy
     }),
     ?assertEqual(connected, wait_for_client_state(Pid, connected, 5000)),
     ?assertMatch({ok, #{<<"tools">> := [_ | _]}},

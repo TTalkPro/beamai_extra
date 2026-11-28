@@ -100,6 +100,7 @@ listener_name(raw_protocol) -> mcp_http_protocol_listener.
 client(Url) ->
     beamai_mcp_client:start_link(#{
         transport => http,
+        protocol_mode => legacy,
         url => Url,
         timeout => 2000,
         init_timeout => 2000,
@@ -110,6 +111,7 @@ client(Url) ->
 chunked_client(Url) ->
     beamai_mcp_client:start_link(#{
         transport => http,
+        protocol_mode => legacy,
         url => Url,
         timeout => 10000,
         init_timeout => 10000

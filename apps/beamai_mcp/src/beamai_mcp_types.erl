@@ -244,7 +244,8 @@ make_server_capabilities(Map) ->
         tools = maps:get(tools, Map, false),
         resources = maps:get(resources, Map, false),
         prompts = maps:get(prompts, Map, false),
-        logging = maps:get(logging, Map, false)
+        logging = maps:get(logging, Map, false),
+        extensions = ensure_extension_map(maps:get(extensions, Map, #{}))
     }.
 
 %% @doc 创建默认客户端能力
@@ -258,7 +259,8 @@ make_client_capabilities(Map) ->
     #mcp_client_capabilities{
         roots = maps:get(roots, Map, false),
         sampling = maps:get(sampling, Map, false),
-        elicitation = maps:get(elicitation, Map, false)
+        elicitation = maps:get(elicitation, Map, false),
+        extensions = ensure_extension_map(maps:get(extensions, Map, #{}))
     }.
 
 %%====================================================================
@@ -390,21 +392,25 @@ prompt_arg_to_map(#mcp_prompt_arg{name = Name, description = Desc, required = Re
 %% @doc 服务器能力转为 map
 -spec server_capabilities_to_map(mcp_server_capabilities()) -> map().
 server_capabilities_to_map(#mcp_server_capabilities{tools = Tools, resources = Resources,
-                                                      prompts = Prompts, logging = Logging}) ->
+                                                      prompts = Prompts, logging = Logging,
+                                                      extensions = Extensions}) ->
     Caps = #{},
     Caps1 = add_capability(Caps, <<"tools">>, Tools),
     Caps2 = add_capability(Caps1, <<"resources">>, Resources),
     Caps3 = add_capability(Caps2, <<"prompts">>, Prompts),
-    add_capability(Caps3, <<"logging">>, Logging).
+    Caps4 = add_capability(Caps3, <<"logging">>, Logging),
+    add_capability(Caps4, <<"extensions">>, Extensions).
 
 %% @doc 客户端能力转为 map
 -spec client_capabilities_to_map(mcp_client_capabilities()) -> map().
 client_capabilities_to_map(#mcp_client_capabilities{roots = Roots, sampling = Sampling,
-                                                      elicitation = Elicitation}) ->
+                                                      elicitation = Elicitation,
+                                                      extensions = Extensions}) ->
     Caps = #{},
     Caps1 = add_capability(Caps, <<"roots">>, Roots),
     Caps2 = add_capability(Caps1, <<"sampling">>, Sampling),
-    add_capability(Caps2, <<"elicitation">>, Elicitation).
+    Caps3 = add_capability(Caps2, <<"elicitation">>, Elicitation),
+    add_capability(Caps3, <<"extensions">>, Extensions).
 
 %%====================================================================
 %% 内部函数
@@ -432,6 +438,11 @@ add_optional_fields(Map, [{Key, Value} | Rest]) ->
 -spec add_capability(map(), binary(), boolean() | map()) -> map().
 add_capability(Map, _Key, false) ->
     Map;
+add_capability(Map, <<"extensions">>, Extensions) when is_map(Extensions) ->
+    case map_size(Extensions) of
+        0 -> Map;
+        _ -> Map#{<<"extensions">> => Extensions}
+    end;
 add_capability(Map, Key, true) ->
     Map#{Key => #{}};
 add_capability(Map, Key, SubCaps) when is_map(SubCaps) ->
@@ -462,3 +473,7 @@ get_header(Headers, Name) ->
         {_, Value} -> Value;
         false -> undefined
     end.
+
+%% @private Normalize caller-supplied extension configuration.
+ensure_extension_map(Map) when is_map(Map) -> Map;
+ensure_extension_map(_) -> #{}.

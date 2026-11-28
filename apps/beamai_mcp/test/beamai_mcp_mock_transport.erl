@@ -22,6 +22,18 @@ send(_Message, #{mute := true} = State) ->
     {ok, State};
 send(Message, #{queue := Q} = State) ->
     case json:decode(Message) of
+        #{<<"method">> := <<"server/discover">>, <<"id">> := Id} ->
+            Resp = beamai_utils:encode_json(#{<<"jsonrpc">> => <<"2.0">>,
+                <<"id">> => Id,
+                <<"result">> => #{
+                    <<"resultType">> => <<"complete">>,
+                    <<"supportedVersions">> => [<<"2026-07-28">>],
+                    <<"capabilities">> => #{<<"tools">> => #{}},
+                    <<"ttlMs">> => 0,
+                    <<"cacheScope">> => <<"private">>,
+                    <<"_meta">> => #{<<"io.modelcontextprotocol/serverInfo">> =>
+                        #{<<"name">> => <<"mock">>, <<"version">> => <<"1">>}}}}),
+            {ok, State#{queue => Q ++ [Resp]}};
         #{<<"method">> := <<"initialize">>, <<"id">> := Id} ->
             Resp = beamai_utils:encode_json(#{<<"jsonrpc">> => <<"2.0">>, <<"id">> => Id,
                 <<"result">> => #{

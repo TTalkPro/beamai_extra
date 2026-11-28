@@ -60,6 +60,7 @@
     timeout :: pos_integer(),
     session_id :: binary() | undefined,
     protocol_version :: binary() | undefined,
+    protocol_mode = legacy :: legacy | modern | auto,
     %% 当前请求的流引用与请求级截止时间
     stream_ref :: reference() | undefined,
     deadline :: integer() | undefined,
@@ -89,6 +90,7 @@ connect(#{url := Url} = Config) ->
     Timeout = maps:get(timeout, Config, 30000),
     SessionId = maps:get(session_id, Config, undefined),
     ProtocolVersion = maps:get(protocol_version, Config, undefined),
+    ProtocolMode = maps:get(protocol_mode, Config, modern),
     MaxBody = maps:get(max_body, Config, ?MCP_HTTP_MAX_BODY),
 
     %% 解析 URL
@@ -115,6 +117,7 @@ connect(#{url := Url} = Config) ->
                         timeout = Timeout,
                         session_id = SessionId,
                         protocol_version = ProtocolVersion,
+                        protocol_mode = ProtocolMode,
                         max_body = MaxBody,
                         connected = true
                     },
@@ -133,11 +136,13 @@ connect(_) ->
 send(Message, #http_gun_state{worker = Worker, path = Path,
                               headers = Headers, session_id = SessionId,
                               protocol_version = ProtocolVersion,
+                              protocol_mode = ProtocolMode,
                               worker_monitor = Monitor,
                               timeout = Timeout} = State) ->
     %% 构建请求头
     RequestHeaders = build_request_headers(Headers, SessionId,
-                                           ProtocolVersion),
+                                           ProtocolVersion, ProtocolMode,
+                                           Message),
     Tag = make_ref(),
     Worker ! {beamai_mcp_http, self(), Tag, {post, Path, RequestHeaders, Message}},
     receive
@@ -289,9 +294,10 @@ ensure_binary(V) when is_list(V) -> list_to_binary(V).
 
 %% @private 构建请求头
 -spec build_request_headers([{binary(), binary()}], binary() | undefined,
-                            binary() | undefined) ->
+                            binary() | undefined, atom(), binary()) ->
     [{binary(), binary()}].
-build_request_headers(Headers, SessionId, ProtocolVersion) ->
+build_request_headers(Headers, SessionId, ProtocolVersion, ProtocolMode,
+                      Message) ->
     BaseHeaders = [
         {<<"content-type">>, <<"application/json">>},
         {<<"accept">>, <<"application/json, text/event-stream">>}
@@ -301,9 +307,49 @@ build_request_headers(Headers, SessionId, ProtocolVersion) ->
         undefined -> BaseHeaders;
         _ -> [{<<"mcp-session-id">>, SessionId} | BaseHeaders]
     end,
-    case ProtocolVersion of
-        undefined -> HeadersWithSession;
-        _ -> HeadersWithSession ++ [{<<"mcp-protocol-version">>, ProtocolVersion}]
+    ProtocolHeaders = case ProtocolMode of
+        modern ->
+            {Method, Name} = message_target(Message),
+            NameHeaders = case Name of
+                undefined -> [];
+                _ -> [{<<"mcp-name">>, Name}]
+            end,
+            [{<<"mcp-protocol-version">>, <<"2026-07-28">>},
+             {<<"mcp-method">>, Method} | NameHeaders];
+        _ ->
+            case ProtocolVersion of
+                undefined -> [];
+                _ -> [{<<"mcp-protocol-version">>, ProtocolVersion}]
+            end
+    end,
+    case ProtocolMode of
+        modern -> BaseHeaders ++ ProtocolHeaders;
+        _ -> HeadersWithSession ++ ProtocolHeaders
+    end.
+
+%% @private Required modern HTTP headers must agree with the JSON-RPC body.
+message_target(Message) ->
+    try json:decode(Message) of
+        #{<<"method">> := Method} = Request ->
+            Params = maps:get(<<"params">>, Request, #{}),
+            Name = case Method of
+                <<"tools/call">> -> maps:get(<<"name">>, Params, undefined);
+                <<"prompts/get">> -> maps:get(<<"name">>, Params, undefined);
+                <<"resources/read">> -> maps:get(<<"uri">>, Params, undefined);
+                <<"tasks/get">> -> maps:get(<<"taskId">>, Params, undefined);
+                <<"tasks/update">> -> maps:get(<<"taskId">>, Params, undefined);
+                <<"tasks/cancel">> -> maps:get(<<"taskId">>, Params, undefined);
+                _ -> undefined
+            end,
+            case is_binary(Name) of
+                true -> {Method, Name};
+                false -> {Method, undefined}
+            end;
+        _ ->
+            {<<"unknown">>, undefined}
+    catch
+        _:_ ->
+            {<<"unknown">>, undefined}
     end.
 
 %% @private 启动 Gun owner 并等待连接就绪

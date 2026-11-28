@@ -33,6 +33,7 @@ client_test_() ->
       fun mute_server_times_out_to_disconnected/0,
       fun late_recv_loop_does_not_crash_disconnected/0,
       fun initialize_on_connected_replies_instead_of_crashing/0,
+      fun modern_ping_does_not_reach_transport/0,
       fun stray_info_in_connected_is_ignored/0]}.
 
 setup() ->
@@ -145,6 +146,14 @@ initialize_on_connected_replies_instead_of_crashing() ->
     ?assertMatch({error, {unsupported_in_state, connected, _}},
                  beamai_mcp_client:initialize(Pid)),
     ?assert(is_process_alive(Pid)),
+    stop(Pid).
+
+%% Modern clients must not send ping; the latest era removed it.
+modern_ping_does_not_reach_transport() ->
+    Pid = start(),
+    connected = wait_for_state(Pid, connected, 2000),
+    ?assertEqual({error, {unsupported_in_modern_era, ping}},
+                 beamai_mcp_client:ping(Pid)),
     stop(Pid).
 
 %% connected 收到端口退出等杂项 info：吞掉，不崩

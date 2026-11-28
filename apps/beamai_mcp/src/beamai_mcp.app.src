@@ -32,6 +32,9 @@
         %% Types
         beamai_mcp_types,
         beamai_mcp_jsonrpc,
+        beamai_mcp_protocol,
+        beamai_mcp_param_headers,
+        beamai_mcp_request_state,
         %% Transport (Client)
         beamai_mcp_transport,
         beamai_mcp_transport_stdio,
@@ -45,6 +48,9 @@
         %% Server
         beamai_mcp_server,
         beamai_mcp_server_sup,
+        beamai_mcp_subscriptions,
+        beamai_mcp_task_store,
+        beamai_mcp_skills,
         beamai_mcp_session_registry,
         beamai_mcp_handler,
         beamai_mcp_cowboy_handler,

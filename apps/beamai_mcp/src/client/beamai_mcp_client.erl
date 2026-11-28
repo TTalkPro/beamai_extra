@@ -132,6 +132,14 @@
     request_id = 1 :: pos_integer(),
     awaiting_connect = [] :: [gen_statem:from()],
     last_error :: term() | undefined,
+    %% MRTR automatic completion.
+    input_required_handler ::
+        fun((map()) -> {ok, map()} | {error, term()}) | undefined,
+    max_input_rounds = 8 :: pos_integer(),
+    pending_contexts = #{} ::
+        #{term() => #{method := binary(), params := map(),
+                      rounds := pos_integer()}},
+    modern_protocol = false :: boolean(),
     %% 超时配置
     init_timeout :: pos_integer(),
     default_timeout :: pos_integer(),
@@ -267,13 +275,18 @@ init(Config) ->
     InitTimeout = maps:get(init_timeout, Config, ?MCP_INIT_TIMEOUT),
     DefaultTimeout = maps:get(default_timeout, Config, ?MCP_DEFAULT_TIMEOUT),
     ToolTimeout = maps:get(tool_timeout, Config, ?MCP_TOOL_CALL_TIMEOUT),
+    MaxInputRounds = maps:get(max_input_rounds, Config, 8),
 
     Data = #data{
         config = Config,
         client_info = ClientInfo,
         init_timeout = InitTimeout,
         default_timeout = DefaultTimeout,
-        tool_timeout = ToolTimeout
+        tool_timeout = ToolTimeout,
+        input_required_handler = maps:get(input_required_handler, Config,
+                                         undefined),
+        max_input_rounds = MaxInputRounds,
+        modern_protocol = maps:get(protocol_mode, Config, modern) =:= modern
     },
 
     %% 自动连接
@@ -458,9 +471,21 @@ connected(info, recv_loop, #data{transport_mod = Mod, transport_state = TState} 
 connected(info, {response, ReqId, Response}, #data{pending_requests = Pending} = Data) ->
     case maps:take(ReqId, Pending) of
         {{From, _Ref}, NewPending} ->
-            Result = extract_result(Response),
-            gen_statem:reply(From, Result),
-            {keep_state, Data#data{pending_requests = NewPending}};
+            {NewData, Action} = handle_client_response(
+                ReqId, Response, From, Data),
+            case Action of
+                {reply, Reply} ->
+                    gen_statem:reply(From, Reply);
+                noreply -> noreply
+            end,
+            case Action of
+                {reply, _} ->
+                    {keep_state, NewData#data{pending_requests = NewPending}};
+                %% MRTR replacement requests are already registered in
+                %% NewData; applying the original request's removal here
+                %% would erase the retry.
+                noreply -> {keep_state, NewData}
+            end;
         error ->
             {keep_state, Data}
     end;
@@ -479,7 +504,13 @@ connected({call, From}, get_capabilities, #data{server_capabilities = Caps} = Da
     {keep_state, Data, [{reply, From, Result}]};
 
 connected({call, From}, ping, Data) ->
-    handle_call_request(?MCP_METHOD_PING, #{}, From, Data);
+    case Data#data.modern_protocol of
+        true ->
+            Error = {error, {unsupported_in_modern_era, ping}},
+            {keep_state, Data, [{reply, From, Error}]};
+        false ->
+            handle_call_request(?MCP_METHOD_PING, #{}, From, Data)
+    end;
 
 connected({call, From}, {list_tools, Cursor}, Data) ->
     handle_call_request(?MCP_METHOD_TOOLS_LIST, build_cursor_params(Cursor), From, Data);
@@ -540,9 +571,107 @@ connected(info, Msg, Data) ->
 handle_call_request(Method, Params, From, Data) ->
     case send_request(Method, Params, From, Data) of
         {ok, NewData} ->
-            {keep_state, NewData};
+            ReqId = NewData#data.request_id - 1,
+            Context = #{method => Method, params => Params, rounds => 1},
+            {keep_state, NewData#data{
+                pending_contexts =
+                    (Data#data.pending_contexts)#{ReqId => Context}}};
         {error, Reason} ->
             {keep_state, Data, [{reply, From, {error, Reason}}]}
+    end.
+
+%% @private Complete an MCP 2026 input_required result automatically.
+%%
+%% The callback receives inputRequests only. Missing callbacks decline; both
+%% decline and callback failures are structured final results rather than an
+%% unbounded retry loop.
+handle_client_response(ReqId, Response, From,
+                       #data{pending_contexts = Contexts} = Data) ->
+    Result = extract_result(Response),
+    case maps:take(ReqId, Contexts) of
+        {#{method := ?MCP_METHOD_TOOLS_CALL} = Context, Remaining}
+        when element(1, Result) =:= ok ->
+            handle_input_required(
+                ReqId, element(2, Result), Context, From, Remaining, Data);
+        {_, Remaining} ->
+            {Data#data{pending_contexts = Remaining},
+             {reply, normalize_result(Result)}}
+    end.
+
+%% @private Client APIs return domain results, not the modern wire envelope.
+normalize_result({ok, Result}) when is_map(Result) ->
+    case maps:get(<<"resultType">>, Result, undefined) of
+        <<"complete">> ->
+            {ok, maps:without(
+                   [<<"resultType">>, <<"cache">>, <<"ttlMs">>,
+                    <<"cacheScope">>, <<"_meta">>],
+                   Result)};
+        _ ->
+            {ok, Result}
+    end;
+normalize_result(Result) ->
+    Result.
+
+handle_input_required(ReqId,
+                      #{<<"resultType">> := <<"input_required">>,
+                        <<"inputRequests">> := Requests,
+                        <<"requestState">> := RequestState} = Original,
+                      #{params := Params, rounds := Rounds} = Context,
+	                      From, Remaining,
+                      #data{input_required_handler = Handler,
+                            max_input_rounds = MaxRounds} = Data) ->
+    case Rounds >= MaxRounds of
+        true ->
+            {Data#data{pending_contexts = Remaining},
+             {reply, {error,
+                      Original#{<<"resultType">> => <<"input_limit_reached">>}}}};
+        false ->
+            case call_input_handler(Handler, Requests) of
+                {ok, InputResponses} ->
+                    RetryParams = Params#{
+                        <<"inputResponses">> => InputResponses,
+                        <<"requestState">> => RequestState
+                    },
+                    case send_request(?MCP_METHOD_TOOLS_CALL, RetryParams,
+                                      From, Data) of
+                        {ok, SentData} ->
+                            NewReqId = SentData#data.request_id - 1,
+                            %% The caller has not removed the original pending
+                            %% request yet, and send_request starts from that
+                            %% same map. Replace the original entry before the
+                            %% connected handler applies its removal.
+                            RetryPending =
+                                maps:remove(ReqId, SentData#data.pending_requests),
+                            {SentData#data{
+                                pending_requests = RetryPending#{
+                                    NewReqId => {From, make_ref()}},
+                                pending_contexts =
+                                    Remaining#{NewReqId =>
+                                                   Context#{rounds => Rounds + 1}}
+                             }, noreply};
+                        {error, Reason} ->
+                            {Data#data{pending_contexts = Remaining},
+                             {reply, {error, {retry_failed, Reason}}}}
+                    end;
+                {error, Reason} ->
+                    {Data#data{pending_contexts = Remaining},
+                     {reply, {error, Original#{
+                         <<"resultType">> => <<"input_declined">>,
+                         <<"reason">> => Reason}}}}
+            end
+    end;
+handle_input_required(_ReqId, Result, _Context, _From, Remaining, Data) ->
+    {Data#data{pending_contexts = Remaining},
+     {reply, normalize_result({ok, Result})}}.
+
+call_input_handler(undefined, _Requests) ->
+    {error, declined};
+call_input_handler(Handler, Requests) ->
+    try Handler(Requests) of
+        {ok, _} = Ok -> Ok;
+        {error, _} = Error -> Error
+    catch
+        _:Reason -> {error, Reason}
     end.
 
 %% @private 构建带游标的参数
@@ -597,7 +726,7 @@ set_transport_protocol(#data{transport_mod = Mod, transport_state = TState,
 
 %% @private 发送 initialize 请求
 send_initialize_request(#data{client_info = ClientInfo} = Data) ->
-    Params = #{
+    BaseParams = #{
         <<"protocolVersion">> => ?MCP_PROTOCOL_VERSION,
         <<"capabilities">> => #{
             <<"roots">> => #{<<"listChanged">> => true},
@@ -605,13 +734,34 @@ send_initialize_request(#data{client_info = ClientInfo} = Data) ->
         },
         <<"clientInfo">> => ClientInfo
     },
+    case Data#data.modern_protocol of
+        true ->
+            send_modern_discovery(ClientInfo, Data);
+        false ->
+            Params = BaseParams,
+            ReqId = make_request_id(Data),
+            Message = beamai_mcp_jsonrpc:encode_request(
+                ReqId, ?MCP_METHOD_INITIALIZE, Params),
+            case send_message(Message, Data) of
+                {ok, NewData} ->
+                    {ok, NewData#data{
+                        pending_requests = #{ReqId => {undefined, make_ref()}},
+                        request_id = Data#data.request_id + 1
+                    }};
+                Error ->
+                    Error
+            end
+    end.
+
+%% @private Modern clients discover instead of creating a session.
+send_modern_discovery(ClientInfo, Data) ->
+    Params = #{<<"_meta">> => modern_meta(ClientInfo)},
     ReqId = make_request_id(Data),
-    Message = beamai_mcp_jsonrpc:encode_request(ReqId, ?MCP_METHOD_INITIALIZE, Params),
+    Message = beamai_mcp_jsonrpc:encode_request(
+        ReqId, ?MCP_METHOD_SERVER_DISCOVER, Params),
     case send_message(Message, Data) of
         {ok, NewData} ->
             {ok, NewData#data{
-                %% 自动 initialize 没有发起 gen_statem:call 的调用方；
-                %% 断连时这个占位不能进入 reply actions。
                 pending_requests = #{ReqId => {undefined, make_ref()}},
                 request_id = Data#data.request_id + 1
             }};
@@ -619,11 +769,22 @@ send_initialize_request(#data{client_info = ClientInfo} = Data) ->
             Error
     end.
 
+modern_meta(ClientInfo) ->
+    #{
+        ?MCP_META_PROTOCOL_VERSION => ?MCP_MODERN_PROTOCOL_VERSION,
+        ?MCP_META_CLIENT_INFO => ClientInfo,
+        ?MCP_META_CLIENT_CAPABILITIES => #{}
+    }.
+
 %% @private 处理 initialize 响应
 handle_initialize_response(#{<<"result">> := Result}, Data) ->
     ServerInfo = maps:get(<<"serverInfo">>, Result, #{}),
     Capabilities = maps:get(<<"capabilities">>, Result, #{}),
-    Version = maps:get(<<"protocolVersion">>, Result, ?MCP_PROTOCOL_VERSION),
+    Version = maps:get(<<"protocolVersion">>, Result,
+        case Data#data.modern_protocol of
+            true -> ?MCP_MODERN_PROTOCOL_VERSION;
+            false -> ?MCP_PROTOCOL_VERSION
+        end),
     {ok, Data#data{
         server_info = ServerInfo,
         server_capabilities = Capabilities,
@@ -638,20 +799,32 @@ handle_initialize_response(_, _Data) ->
 %% 通知没有响应体，发送失败不阻断握手；返回穿过 state 的 Data 供调用方接续。
 -spec send_initialized_notification(#data{}) -> #data{}.
 send_initialized_notification(#data{transport_mod = Mod, transport_state = TState} = Data) ->
-    Message = beamai_mcp_jsonrpc:encode_notification(?MCP_NOTIFY_INITIALIZED, #{}),
-    case Mod:send(Message, TState) of
-        {ok, NewTState} -> Data#data{transport_state = NewTState};
-        {error, Reason} ->
-            logger:debug("MCP initialized notification failed: ~p", [Reason]),
-            Data
+    case Data#data.modern_protocol of
+        true -> Data;
+        false ->
+            Message = beamai_mcp_jsonrpc:encode_notification(
+                ?MCP_NOTIFY_INITIALIZED, #{}),
+            case Mod:send(Message, TState) of
+                {ok, NewTState} -> Data#data{transport_state = NewTState};
+                {error, Reason} ->
+                    logger:debug("MCP initialized notification failed: ~p",
+                                 [Reason]),
+                    Data
+            end
     end.
 
 %% @private 发送请求
 send_request(Method, Params, From, Data) ->
+    FinalParams = case Data#data.modern_protocol of
+        true ->
+            Params#{<<"_meta">> => modern_meta(Data#data.client_info)};
+        false ->
+            Params
+    end,
     ReqId = make_request_id(Data),
-    Message = case maps:size(Params) =:= 0 of
+    Message = case maps:size(FinalParams) =:= 0 of
         true -> beamai_mcp_jsonrpc:encode_request(ReqId, Method);
-        false -> beamai_mcp_jsonrpc:encode_request(ReqId, Method, Params)
+        false -> beamai_mcp_jsonrpc:encode_request(ReqId, Method, FinalParams)
     end,
     case send_message(Message, Data) of
         {ok, NewData} ->

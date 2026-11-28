@@ -1,5 +1,54 @@
 # BeamAI Extra - Task List
 
+## MCP 2026-07-28 Modern Protocol Upgrade（2026-11-28）
+
+> 目标：将 `beamai_mcp` 升级到 MCP `2026-07-28` modern era：无 initialize/
+> session 的 per-request 协议、`server/discover`、标准 HTTP 头、
+> `subscriptions/listen`、MRTR、可缓存结果与扩展协商。legacy `2025-11-25`
+> 在迁移期内继续保留。
+
+### 任务索引
+
+每个设计对应一个任务，执行顺序即下表顺序：
+
+1. [Core Envelope and Discovery](tasks/mcp_2026_core_discovery.md)  
+   设计：[designs/mcp_2026_core_discovery.md](designs/mcp_2026_core_discovery.md)
+2. [Stateless Streamable HTTP](tasks/mcp_2026_stateless_http.md)  
+   设计：[designs/mcp_2026_stateless_http.md](designs/mcp_2026_stateless_http.md)
+3. [Cacheable Results and Deterministic Lists](tasks/mcp_2026_cache_and_lists.md)  
+   设计：[designs/mcp_2026_cache_and_lists.md](designs/mcp_2026_cache_and_lists.md)
+4. [Multi Round-Trip Requests](tasks/mcp_2026_mrtr.md)  
+   设计：[designs/mcp_2026_mrtr.md](designs/mcp_2026_mrtr.md)
+5. [subscriptions/listen](tasks/mcp_2026_subscriptions.md)  
+   设计：[designs/mcp_2026_subscriptions.md](designs/mcp_2026_subscriptions.md)
+6. [Extensions, Tasks, and Skills](tasks/mcp_2026_extensions.md)  
+   设计：[designs/mcp_2026_extensions.md](designs/mcp_2026_extensions.md)
+
+### 执行状态
+
+- [x] Task 1: Core Envelope and Discovery
+- [x] Task 2: Stateless Streamable HTTP
+- [x] Task 3: Cacheable Results and Deterministic Lists
+- [x] Task 4: Multi Round-Trip Requests
+- [x] Task 5: subscriptions/listen
+- [x] Task 6: Extensions, Tasks, and Skills
+- [x] Final gate: `rebar3 xref`, `rebar3 eunit --app=beamai_mcp`, and focused
+  modern-era end-to-end tests; additionally `rebar3 dialyzer` is clean and the
+  full root suite passes (`845 tests / 0 failures`).
+
+### 兼容性策略
+
+- 默认 HTTP 路由先保持 `2025-11-25` 兼容，modern mode 必须显式开启。
+- modern wire 字段在 handler 边界 lift/attach，现有 one-argument tool/resource/
+  prompt handler 不做破坏性迁移。
+- Deprecated Roots/Sampling/Logging 不新增实现面；仅保留 legacy 行为。
+- Apps/Events/Server Card 不在本轮范围内，只保留通用 extension capability
+  negotiation。
+
+> 2026-11-28 更新：基线六项完成后，后续 Modern-First Runtime 已把未配置的
+> HTTP/client 默认切到 `2026-07-28`；`legacy` 仍通过 `protocol_mode => legacy`
+> 显式保留。
+
 ## 下游质量门与依赖适配（2026-10-15）
 
 > 目标：修复升级排查中暴露的 examples 加载路径、静态检查噪音、dialyzer 防御分支
@@ -39,6 +88,30 @@
 | examples | `make -C examples test`：9 tests / 0 failures |
 | xref | 显式框架库检查集，0 告警（`exports_not_used` 不启用，另走 API 审计） |
 | dialyzer | 0 warning |
+
+## MCP 2026-07-28 Modern-First Runtime（2026-11-28）
+
+> 目标：在 six-task modern 基线之上，把最新协议行为设为默认路径，并补齐
+> SEP-2243 参数头和 request-scoped logging/subscription runtime 细节。
+> legacy `2025-11-25` 改为显式 opt-in，继续用于迁移期。
+
+### 任务索引
+
+1. [Modern-First Defaults](tasks/mcp_2026_modern_default.md)  
+   设计：[designs/mcp_2026_modern_default.md](designs/mcp_2026_modern_default.md)
+2. [SEP-2243 Parameter Headers](tasks/mcp_2026_param_headers.md)  
+   设计：[designs/mcp_2026_param_headers.md](designs/mcp_2026_param_headers.md)
+3. [Request Runtime Metadata](tasks/mcp_2026_request_runtime.md)  
+   设计：[designs/mcp_2026_request_runtime.md](designs/mcp_2026_request_runtime.md)
+
+### 执行状态
+
+- [x] Task 7: Modern-First Defaults
+- [x] Task 8: SEP-2243 Parameter Headers
+- [x] Task 9: Request Runtime Metadata
+- [x] Final gate: `rebar3 xref`, focused MCP suites (`57 tests / 0 failures`),
+  `rebar3 eunit --app=beamai_mcp` (`85 tests / 0 failures`), `rebar3 dialyzer`
+  (0 warnings), and full root `rebar3 eunit` (`858 tests / 0 failures`).
 
 ## AG-UI Runtime（`beamai_agui`）（2026-09-03）
 
