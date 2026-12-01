@@ -42,6 +42,30 @@ deadline_then_background_test() ->
         beamai_privacy_llama:stop(L)
     end.
 
+concurrency_test() ->
+    Slow = fun(_Msgs, _Opts) -> timer:sleep(300), {ok, <<"{\"entities\":[]}">>} end,
+    {ok, L} = beamai_privacy_llama:start(#{chat_fun => Slow, concurrency => 2, deadline_ms => 2000}),
+    try
+        T0 = erlang:monotonic_time(millisecond),
+        ?assertEqual({ok, [[], []]}, beamai_privacy_llama:detect(L, [<<"text one">>, <<"text two">>])),
+        %% 两段并行读：约 300 ms，而不是串行的 600 ms
+        ?assert(erlang:monotonic_time(millisecond) - T0 < 550)
+    after
+        beamai_privacy_llama:stop(L)
+    end.
+
+per_call_deadline_test() ->
+    Slow = fun(_Msgs, _Opts) -> timer:sleep(300), {ok, ?U("{\"entities\":[{\"text\":\"赵敏\",\"type\":\"PERSON\"}]}")} end,
+    {ok, L} = beamai_privacy_llama:start(#{chat_fun => Slow, deadline_ms => 5000}),
+    try
+        T0 = erlang:monotonic_time(millisecond),
+        ?assertEqual({ok, [[]]}, beamai_privacy_llama:detect(L, [?U("交给赵敏")], 50)),
+        ?assert(erlang:monotonic_time(millisecond) - T0 < 250),
+        ?assertMatch({ok, [[#{kind := <<"PERSON">>}]]}, beamai_privacy_llama:detect(L, [?U("交给赵敏")], 2000))
+    after
+        beamai_privacy_llama:stop(L)
+    end.
+
 error_blocks_test() ->
     {ok, L} = beamai_privacy_llama:start(#{chat_fun => fun(_, _) -> {error, econnrefused} end}),
     try
@@ -92,6 +116,16 @@ chunks_test() ->
     %% 切在句末
     [?assert(binary:longest_common_suffix([Ch, ?U("。")]) > 0) || Ch <- lists:droplast(Chunks)],
     ?assertEqual([<<"short">>], beamai_privacy_llama:chunks(<<"short">>, 800)).
+
+chat_body_test() ->
+    B = beamai_privacy_llama:chat_body(beamai_privacy_llama:messages(<<"x">>), #{model => <<"m">>}),
+    ?assertMatch(#{<<"model">> := <<"m">>, <<"max_tokens">> := 256, <<"temperature">> := 0,
+                   <<"response_format">> := #{<<"type">> := <<"json_schema">>},
+                   <<"chat_template_kwargs">> := #{<<"enable_thinking">> := false}}, B),
+    ?assertEqual(6, length(maps:get(<<"messages">>, B))),
+    ?assertEqual({ok, <<"{}">>}, beamai_privacy_llama:chat_content(
+        #{<<"choices">> => [#{<<"message">> => #{<<"content">> => <<"<think>\n\n</think>\n{}">>}}]})),
+    ?assertMatch({error, {bad_response, _}}, beamai_privacy_llama:chat_content(#{})).
 
 messages_shape_test() ->
     Ms = beamai_privacy_llama:messages(<<"x">>),

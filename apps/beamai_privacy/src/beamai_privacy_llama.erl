@@ -19,11 +19,11 @@
 %%%
 %%% ═══ 契约 ═══ `detect(Server, Texts)' ⇒ `{ok, [[span]]}'（与 Texts 同序，字节偏移）
 %%% | `{error, Reason}'。`detector/1' 包成 beamai_privacy_mask 要的函数。
-%%% ═══ 排队 ═══ 同一时刻只跑一件（小模型服务通常只开一个槽）；同一段文字在队里
-%%% 只排一次。
+%%% ═══ 排队 ═══ 同一时刻至多跑 `concurrency' 件（缺省 1；与 llama-server 的 `-np'
+%%% 槽数对齐）；同一段文字在队里只排一次。
 %%% ═══ 缓存 ═══ 按**正文 SHA-256** 存片段（偏移 / 类型），⛔ 存正文；缺省 2 万段，
 %%% 先进先出。历史消息每轮都会再来 ⇒ 每段只读一次。
-%%% ═══ 时限 ═══ 一批等 `deadline_ms'（缺省 2000）；到点还没读完的段这一次回 []
+%%% ═══ 时限 ═══ 一批等 `deadline_ms'（缺省 2000；`detect/3' 可按次指定）；到点还没读完的段这一次回 []
 %%% （只靠规则），它们在后台接着读、进缓存，下一轮就有。⚠ 慢 ≠ 坏。
 %%% ═══ 坏了即拦 ═══ 模型调用出错（连不上、HTTP 错误）⇒ 这一批回 `{error, _}'
 %%% ⇒ beamai_privacy_mask 回 detector_failed ⇒ beamai_privacy_filter 拦下请求。
@@ -31,6 +31,7 @@
 %%% Opts：`url'（必填，除非给 chat_fun）· `model' · `api_key'（llama-server
 %%% `--api-key'；宿主从环境变量读了再传，⛔ 写进配置文件）· `deadline_ms' 2000 ·
 %%% `cache_size' 20000 · `max_tokens' 256 · `chunk_chars' 800 · `http_timeout' 60000 ·
+%%% `concurrency' 1 ·
 %%% `chat_fun'（`fun(Messages, Opts) -> {ok, Content} | {error, R}'，判据注入假模型）。
 %%% @end
 %%%-------------------------------------------------------------------
@@ -38,14 +39,14 @@
 
 -behaviour(gen_server).
 
--export([start_link/1, start/1, stop/1, detect/2, detector/1]).
+-export([start_link/1, start/1, stop/1, detect/2, detect/3, detector/1]).
 %% 纯函数部分（判据直接测）
 -export([kinds/0, schema/0, messages/1, parse_entities/1, spans_of/2, chunks/2, cache_key/1,
-         http_chat/2]).
+         http_chat/2, chat_body/2, chat_content/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(DEFAULTS, #{deadline_ms => 2000, cache_size => 20000, max_tokens => 256,
-                    chunk_chars => 800, http_timeout => 60000}).
+                    chunk_chars => 800, http_timeout => 60000, concurrency => 1}).
 -define(CHUNK_OVERLAP, 80).
 
 -record(st, {opts :: map(),
@@ -54,7 +55,7 @@
              cache_order = queue:new() :: queue:queue(binary()),
              pending = #{} :: #{binary() => [reference()]},
              todo = queue:new() :: queue:queue({binary(), binary()}),
-             worker :: undefined | {pid(), reference(), binary()}}).
+             workers = #{} :: #{reference() => {pid(), binary()}}}).
 
 %%====================================================================
 %% API
@@ -71,12 +72,20 @@ stop(Server) -> gen_server:stop(Server).
 
 %% @doc 一批正文 ⇒ 每段的片段表（见模块头的契约）
 -spec detect(pid(), [binary()]) -> {ok, [[beamai_privacy_mask:span()]]} | {error, term()}.
-detect(_Server, []) ->
-    {ok, []};
 detect(Server, Texts) ->
+    detect(Server, Texts, default).
+
+%% @doc 同 detect/2，这一批最多等 DeadlineMs 毫秒（`default' = 启动时的 deadline_ms）。
+%% 宿主的时限是运行参数、可以热改时用它
+-spec detect(pid(), [binary()], non_neg_integer() | default) ->
+    {ok, [[beamai_privacy_mask:span()]]} | {error, term()}.
+detect(_Server, [], _Deadline) ->
+    {ok, []};
+detect(Server, Texts, Deadline0) ->
     Alias = alias([explicit_unalias]),
     try
-        {Deadline, States} = gen_server:call(Server, {submit, Texts, Alias}, infinity),
+        {Default, States} = gen_server:call(Server, {submit, Texts, Alias}, infinity),
+        Deadline = case Deadline0 of default -> Default; D -> D end,
         Until = erlang:monotonic_time(millisecond) + Deadline,
         collect(States, Alias, Until, #{})
     after
@@ -120,16 +129,27 @@ handle_call(_Req, _From, St) ->
 
 handle_cast(_Msg, St) -> {noreply, St}.
 
-handle_info({?MODULE, done, Pid, Key, Result}, #st{worker = {Pid, MRef, Key}} = St) ->
-    demonitor(MRef, [flush]),
-    {noreply, maybe_start(finish(Key, Result, St#st{worker = undefined}))};
-handle_info({'DOWN', MRef, process, Pid, Reason}, #st{worker = {Pid, MRef, Key}} = St) ->
-    {noreply, maybe_start(finish(Key, {error, {worker_down, Reason}}, St#st{worker = undefined}))};
+handle_info({?MODULE, done, MRef, Result}, #st{workers = Ws} = St) ->
+    case maps:take(MRef, Ws) of
+        {{_Pid, Key}, Ws1} ->
+            demonitor(MRef, [flush]),
+            {noreply, maybe_start(finish(Key, Result, St#st{workers = Ws1}))};
+        error ->
+            {noreply, St}
+    end;
+handle_info({'DOWN', MRef, process, _Pid, Reason}, #st{workers = Ws} = St) ->
+    case maps:take(MRef, Ws) of
+        {{_, Key}, Ws1} ->
+            {noreply, maybe_start(finish(Key, {error, {worker_down, Reason}}, St#st{workers = Ws1}))};
+        error ->
+            {noreply, St}
+    end;
 handle_info(_Msg, St) ->
     {noreply, St}.
 
-terminate(_Reason, #st{worker = {Pid, _, _}}) -> exit(Pid, kill), ok;
-terminate(_Reason, _St) -> ok.
+terminate(_Reason, #st{workers = Ws}) ->
+    [exit(Pid, kill) || {Pid, _} <- maps:values(Ws)],
+    ok.
 
 %%====================================================================
 %% 内部 - 排队与等待
@@ -149,22 +169,25 @@ submit(Text, Alias, #st{cache = Cache, pending = Pending, todo = Todo} = St) ->
             end
     end.
 
-maybe_start(#st{worker = undefined, todo = Todo} = St) ->
-    case queue:out(Todo) of
-        {empty, _} -> St;
+%% 有空位（运行中的少于 concurrency）就从队头起新的读取进程
+maybe_start(#st{workers = Ws, todo = Todo, opts = Opts} = St) ->
+    case map_size(Ws) < max(1, maps:get(concurrency, Opts)) andalso queue:out(Todo) of
         {{value, {Key, Text}}, Rest} ->
             Server = self(),
-            #st{chat_fun = Chat, opts = Opts} = St,
+            #st{chat_fun = Chat} = St,
+            Ref = make_ref(),
             {Pid, MRef} = spawn_monitor(fun() ->
+                MR = receive {Ref, M} -> M end,
                 Result = try read_text(Chat, Opts, Text)
                          catch C:R -> {error, {C, R}}
                          end,
-                Server ! {?MODULE, done, self(), Key, Result}
+                Server ! {?MODULE, done, MR, Result}
             end),
-            St#st{worker = {Pid, MRef, Key}, todo = Rest}
-    end;
-maybe_start(St) ->
-    St.
+            Pid ! {Ref, MRef},
+            maybe_start(St#st{workers = Ws#{MRef => {Pid, Key}}, todo = Rest});
+        _ ->
+            St
+    end.
 
 finish(Key, Result, #st{pending = Pending} = St) ->
     Waiters = maps:get(Key, Pending, []),
@@ -236,34 +259,43 @@ read_chunks([C | Rest], Chat, Opts, Text, Acc) ->
 -spec http_chat(list(), map()) -> {ok, binary()} | {error, term()}.
 http_chat(Messages, Opts) ->
     Url = iolist_to_binary([string:trim(maps:get(url, Opts), trailing, "/"), <<"/v1/chat/completions">>]),
-    Body0 = #{<<"messages">> => [#{<<"role">> => atom_to_binary(R), <<"content">> => C}
-                                 || #{role := R, content := C} <- Messages],
-              <<"temperature">> => 0,
-              <<"top_k">> => 1,
-              <<"max_tokens">> => maps:get(max_tokens, Opts),
-              <<"stream">> => false,
-              <<"response_format">> => #{<<"type">> => <<"json_schema">>,
-                                         <<"json_schema">> => #{<<"name">> => <<"entities">>,
-                                                                <<"strict">> => true,
-                                                                <<"schema">> => schema()}},
-              %% Qwen3 等混合推理模型：识别不需要想，关掉思考（--jinja 模板认这个）
-              <<"chat_template_kwargs">> => #{<<"enable_thinking">> => false}},
-    Body = case maps:find(model, Opts) of
-               {ok, Model} -> Body0#{<<"model">> => Model};
-               error -> Body0
-           end,
     Headers = case maps:find(api_key, Opts) of
                   {ok, K} when is_binary(K), K =/= <<>> -> [{<<"authorization">>, <<"Bearer ", K/binary>>}];
                   _ -> []
               end,
-    case beamai_http:post_json(Url, Body, #{timeout => maps:get(http_timeout, Opts), headers => Headers}) of
-        {ok, #{<<"choices">> := [#{<<"message">> := #{<<"content">> := Content}} | _]}} when is_binary(Content) ->
-            {ok, strip_think(Content)};
-        {ok, Other} ->
-            {error, {bad_response, Other}};
-        {error, _} = E ->
-            E
+    case beamai_http:post_json(Url, chat_body(Messages, Opts),
+                               #{timeout => maps:get(http_timeout, Opts), headers => Headers}) of
+        {ok, Resp} -> chat_content(Resp);
+        {error, _} = E -> E
     end.
+
+%% @doc 识别请求的 `/v1/chat/completions' 请求体（宿主用自己的 HTTP 客户端时拿它，
+%% 再把回复交给 chat_content/1）。Opts 认 `max_tokens'（缺省 256）与 `model'
+-spec chat_body([map()], map()) -> map().
+chat_body(Messages, Opts) ->
+    Body = #{<<"messages">> => [#{<<"role">> => atom_to_binary(R), <<"content">> => C}
+                                || #{role := R, content := C} <- Messages],
+             <<"temperature">> => 0,
+             <<"top_k">> => 1,
+             <<"max_tokens">> => maps:get(max_tokens, Opts, 256),
+             <<"stream">> => false,
+             <<"response_format">> => #{<<"type">> => <<"json_schema">>,
+                                        <<"json_schema">> => #{<<"name">> => <<"entities">>,
+                                                               <<"strict">> => true,
+                                                               <<"schema">> => schema()}},
+             %% Qwen3 等混合推理模型：识别不需要想，关掉思考（--jinja 模板认这个）
+             <<"chat_template_kwargs">> => #{<<"enable_thinking">> => false}},
+    case maps:find(model, Opts) of
+        {ok, Model} when is_binary(Model), Model =/= <<>> -> Body#{<<"model">> => Model};
+        _ -> Body
+    end.
+
+%% @doc 解码后的回复 ⇒ {ok, 正文} | {error, {bad_response, _}}
+-spec chat_content(term()) -> {ok, binary()} | {error, term()}.
+chat_content(#{<<"choices">> := [#{<<"message">> := #{<<"content">> := Content}} | _]}) when is_binary(Content) ->
+    {ok, strip_think(Content)};
+chat_content(Other) ->
+    {error, {bad_response, Other}}.
 
 %% 有的模板 / 服务版本会把空的思考块留在正文里
 strip_think(Content) ->

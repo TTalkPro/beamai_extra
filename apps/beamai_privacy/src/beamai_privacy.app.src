@@ -4,7 +4,11 @@
     {registered, []},
     %% crypto：HMAC 占位符与 SHA-256 缓存键；beamai_core：filter 契约与 HTTP 客户端。
     %% 本应用无进程树：映射表、识别器都由宿主按需启动、自己持有。
+    %% beamai_core 是可选依赖：不用 beamai 的宿主（如 LiteGate）只用脱敏内核，
+    %% llama 识别器经 chat_fun 注入自己的 HTTP 调用即可；不用 beamai_privacy_filter
+    %% 与缺省的 http_chat 时不需要它。注：optional_applications 的条目必须同时出现在 applications 中。
     {applications, [kernel, stdlib, crypto, beamai_core]},
+    {optional_applications, [beamai_core]},
     {env, []},
     {modules, []}
 ]}.

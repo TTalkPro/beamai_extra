@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `beamai_privacy_llama` 支持并发识别（`concurrency` 选项，与 llama-server 的
+  `-np` 槽数对齐），一次最多并行 `concurrency` 段文本。
+- `beamai_privacy_llama:detect/3` 支持按次指定时限（`default` = 启动时的
+  `deadline_ms`），宿主的时限可热改。
+- `beamai_privacy_llama` 导出 `chat_body/2` 与 `chat_content/1`，宿主可用自己的
+  HTTP 客户端发请求、再交给本模块解码回复。
+
 ### Changed
 
 - 同步中文与英文 README 到当前 7 个 OTP 应用：补充 `beamai_agui` 文档入口、
@@ -11,6 +20,8 @@
   Agent 与 AG-UI 示例及其运行要求。
 - 修正本地源码模块统计，并补充英文 README 中缺失的隐私脱敏 / 命令沙盒应用
   结构与依赖关系。
+- `beamai_core` 在 `beamai_privacy` 中改为可选依赖：只用脱敏内核的宿主（如
+  LiteGate）不再被迫引入。
 
 ## [2.3.0] - 2026-12-01
 
