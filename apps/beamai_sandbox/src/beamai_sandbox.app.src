@@ -1,6 +1,6 @@
 {application, beamai_sandbox, [
     {description, "BeamAI Sandbox - 命令沙盒（Linux bubblewrap）、审批编排与路径守卫"},
-    {vsn, "2.3.0"},
+    {vsn, "2.4.0"},
     {registered, [beamai_sandbox_sup, beamai_sandbox_registry]},
     {mod, {beamai_sandbox_app, []}},
     {applications, [kernel, stdlib]},
