@@ -1,5 +1,36 @@
 # Changelog
 
+## [2.5.0] - 2026-12-01
+
+本版聚焦 beamai_privacy 的类型目录与提示词规则（设计见
+designs/privacy_catalog_cues.md，供 LiteGate 的脱敏中心使用）。
+
+### Added
+
+- **类型目录** `beamai_privacy_rules:catalog/0`：22 个内置类型的代码、分组（secret / pii / network）、
+  开关分组、缺省、中英文显示名与说明、样例、识别方式（rule / cue / heuristic / model）。
+  规则与目录由同一张表生成；每个样例都必须被认成该类型（单测）。
+- **六类新内置类型**：
+  - SSN（美国社会安全号，排除无效号段）
+  - SERIAL（「序列号 / S/N / Serial」后的值）
+  - HOME_USER（主目录里的用户名，缺省关）
+  - USER_HOST（命令行里的「用户@主机」，缺省关）
+  - BUCKET（云存储桶名，缺省关）
+  - CRYPTO（WIF / 扩展私钥 / BIP-39 助记词 / 以太坊私钥，都要过校验）
+- 开关映射多认一个分组键 `network`（只管新增的网络类类型；MAC、IP 为兼容仍归 pii）。
+- **提示词规则**：用户规则可写 `#{cues, value, min, max, kind}`，认「提示词 + 分隔 + 值」、只遮值；
+  值形状 digits / alnum / word / until_punct / {regex, P}。
+- 正则规则可用 `group` 只遮某一组。
+- `beamai_privacy_words:compile/2`（`max_rules` 至多 2048）。脱敏器 `beamai_privacy:new/1` 的 `max_rules` 选项透传给它。
+- **形状替身** `beamai_privacy_shape:fake/3`：同格式、确定性的假值（保留前缀、长度、字符类别；
+  有校验的格式故意不通过），给「保留密钥格式」用。
+- 校验函数：`base58_decode/1`、`base58check/1`、`wif/1`、`xprv/1`、`bip39/1`、`bip39_index/1`。
+  BIP-39 英文词表放在 `priv/bip39_english.txt`（2048 词，2-clause BSD）。
+
+### Compatibility
+
+- 现有类型的代码、缺省、开关分组不变；`builtin/0` 的每条规则多了 `default` 字段，可能还有 `find`（自定义查找函数）。
+
 ## [2.4.1] - 2026-12-01
 
 ### Added

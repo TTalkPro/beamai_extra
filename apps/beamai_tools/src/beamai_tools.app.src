@@ -1,6 +1,6 @@
 {application, beamai_tools, [
     {description, "BeamAI Tools System - Tools, Middleware, and Tool Modules"},
-    {vsn, "2.4.1"},
+    {vsn, "2.5.0"},
     {registered, []},
     {applications, [kernel, stdlib, beamai_core, beamai_llm]},
     {env, []},
