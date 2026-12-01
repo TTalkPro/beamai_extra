@@ -28,8 +28,12 @@
 
 - **协议支持**: A2A、MCP 和 AG-UI
   - Agent-to-Agent 通信协议
-  - Model Context Protocol 集成
-  - Agent 事件流运行时
+  - Model Context Protocol 集成（默认 `2026-07-28` modern era，legacy 可显式启用）
+  - Agent 事件流运行时：会话持久化、断线重连、状态差分、认证与限流、SubAgent lane
+
+- **安全扩展**: 隐私脱敏与命令沙盒
+  - 发给模型前脱敏，返回文本与流式 token 中还原敏感信息
+  - Linux bubblewrap 命令沙盒、文件路径守卫与审批编排
 
 - **RAG**: 检索增强生成
   - 向量嵌入和相似度搜索
@@ -453,6 +457,7 @@ BeamAI 使用 Gun 作为唯一 HTTP 后端（支持 HTTP/2）。
 | **beamai_tools** | 工具和中间件系统：Tool 模块、Middleware、安全验证 | 本项目 | [README](apps/beamai_tools/README.md) |
 | **beamai_a2a** | A2A 协议：Agent 间通信、服务端/客户端 | 本项目 | [README](apps/beamai_a2a/README.md) |
 | **beamai_mcp** | MCP 协议：Model Context Protocol 实现 | 本项目 | [README](apps/beamai_mcp/README.md) |
+| **beamai_agui** | AG-UI Runtime：事件编排、会话、HTTP/SSE、插件 | 本项目 | [README](apps/beamai_agui/README.md) |
 | **beamai_rag** | RAG 功能：文档分割、向量嵌入、相似度搜索、重排序、上下文生成 | 本项目 | [README](apps/beamai_rag/README.md) |
 | **beamai_privacy** | 隐私脱敏：发给模型前把密钥 / 个人信息换成占位符、回来后还原；llama.cpp 识别器 | 本项目 | [设计](designs/privacy_sandbox.md) |
 | **beamai_sandbox** | 命令沙盒：Linux bubblewrap、审批编排、路径守卫、沙盒版 shell 工具 | 本项目 | [设计](designs/privacy_sandbox.md) |
@@ -465,24 +470,34 @@ rebar3 compile
 
 # 启动 Shell
 rebar3 shell
+
+# 在 examples 目录中编译并启动示例 Shell
+cd examples
+make compile
+make shell
 ```
 
 ### 示例文件
 
 | 文件 | 说明 | 需要 LLM |
 |------|------|----------|
-| `example_llm_config.erl` | LLM 配置辅助模块 | - |
-| `example_agent.erl` | Agent 基本用法（单轮、多轮、工具调用、流式） | 部分 |
-| `example_agent_hitl.erl` | Agent Human-in-the-Loop 中断恢复 | 否（Mock） |
-| `example_agent_scenarios.erl` | Agent 高级场景（回调、并发、Coordinator） | 部分 |
-| `example_deepagent.erl` | DeepAgent 规划执行、反思、轨迹检查 | 部分 |
-| `example_deepagent_tools.erl` | DeepAgent 工具集成（文件、Shell、自定义） | 是 |
-| `test_anthropic_agent.erl` | Agent 和 DeepAgent 端到端测试 | 是 |
+| `example_llm_config.erl` | LLM 配置辅助模块 | 否 |
+| `example_agent.erl` | Agent 基本用法：单轮、多轮、Plugin 和文件工具 | 部分函数需要 |
+| `example_agent_scenarios.erl` | Agent 场景：跨轮 Memory 与 Plugin | 部分函数需要 |
+| `example_agui_full.erl` | AG-UI 九个场景走查；`run/0` 离线，`live/0` 使用 MiniMax | `run/0` 不需要 |
+| `example_agui_scripted.erl` | 脚本化 LLM，让 AG-UI 事件形状离线可验证 | 否 |
+| `example_agui_live.erl` | AG-UI 真 LLM、HTTP、SSE 和共享状态联调 | 是 |
+| `example_agui_server.erl` | 供 CopilotKit / AG-UI 前端连接的联调服务 | 是 |
+| `example_agui_durable.erl` | 暂停态与聊天历史落 DETS，跨 BEAM 重启恢复 | 是 |
+| `example_agui_genui.erl` | Open Generative UI 活动插件示例 | 否 |
+| `test_anthropic_agent.erl` | Anthropic 兼容 API 的 Agent 集成测试 | 是 |
 | `test_zhipu_anthropic.erl` | Zhipu Anthropic 兼容 API 集成测试 | 是 |
+| `live_minimax.erl` | MiniMax API、Agent 和工具循环 live 测试 | 是 |
+| `live_embedding.erl` | OpenAI 兼容 embedding 服务 live 测试 | 否 |
 
-### 集成测试（Agent + DeepAgent）
+### 集成测试
 
-使用 `test_zhipu_anthropic` 模块对 Agent 和 DeepAgent 进行端到端测试：
+使用 `test_zhipu_anthropic` 模块对 Agent 进行端到端测试：
 
 ```bash
 export ZHIPU_API_KEY=your_key_here
@@ -499,8 +514,6 @@ test_zhipu_anthropic:run_all().
 test_zhipu_anthropic:test_agent_simple().       %% Agent 单轮对话
 test_zhipu_anthropic:test_agent_multi_turn().   %% Agent 多轮对话（上下文记忆）
 test_zhipu_anthropic:test_agent_with_tools().   %% Agent 工具调用
-test_zhipu_anthropic:test_deepagent_simple().   %% DeepAgent 简单任务
-test_zhipu_anthropic:test_deepagent_planned().  %% DeepAgent 规划执行
 ```
 
 ## 项目统计
@@ -509,7 +522,7 @@ test_zhipu_anthropic:test_deepagent_planned().  %% DeepAgent 规划执行
 |------|------|
 | **OTP 应用（本项目）** | 7 个 |
 | **核心依赖（BeamAI）** | 3 个 |
-| **源代码模块（本项目）** | ~80 个 |
+| **源代码模块（本项目）** | 113 个 |
 
 **本项目应用：**
 - beamai_tools
@@ -556,6 +569,10 @@ rebar3 dialyzer
 ## 许可证
 
 Apache-2.0
+
+## 变更记录
+
+版本变更与破坏性 API 说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 贡献
 

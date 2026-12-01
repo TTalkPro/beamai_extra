@@ -28,8 +28,12 @@ This project depends on the `v2.0.0` tag of the [BeamAI core library](https://gi
 
 - **Protocol Support**: A2A, MCP, and AG-UI
   - Agent-to-Agent communication protocol
-  - Model Context Protocol integration
-  - Agent event-stream runtime
+  - Model Context Protocol integration (defaults to the `2026-07-28` modern era; legacy mode remains opt-in)
+  - Agent event-stream runtime: durable sessions, reconnects, state deltas, auth/rate limiting, and SubAgent lanes
+
+- **Security Extensions**: privacy masking and command sandboxing
+  - Mask sensitive data before model calls and restore it in responses and streamed tokens
+  - Linux bubblewrap command sandbox, path guards, and approval orchestration
 
 - **RAG**: Retrieval-Augmented Generation
   - Vector embeddings and similarity search
@@ -214,9 +218,19 @@ apps/
 │   ├── Runtime        # sessions, registry, run orchestration
 │   └── HTTP           # framework-neutral HTTP layer and Cowboy adapter
 │
-└── beamai_rag/         # RAG functionality
-    ├── Embeddings     # Vector embeddings
-    └── Vector Store   # Vector storage
+├── beamai_rag/         # RAG functionality
+│   ├── Embeddings     # Vector embeddings
+│   └── Vector Store   # Vector storage
+│
+├── beamai_privacy/     # Privacy masking
+│   ├── Rules          # rules / user words / Chinese-person names
+│   ├── llama.cpp      # model-based recognizer (HTTP)
+│   └── Filter         # around_chat masking / restore + token-stream restore
+│
+└── beamai_sandbox/     # Command sandbox
+    ├── bwrap          # Linux bubblewrap
+    ├── Orchestrator   # approval -> sandbox -> denial detection -> retry
+    └── Tools          # sandboxed shell_execute and guarded file-tool paths
 ```
 
 ### Dependency Relationships
@@ -230,7 +244,8 @@ apps/
 ┌────────────────┴───────────────────────────────────┐
 │   Services Layer (Project Extensions)              │
 │  (beamai_tools, beamai_rag, beamai_a2a,            │
-│   beamai_mcp, beamai_agui)                          │
+│   beamai_mcp, beamai_agui, beamai_privacy,
+│   beamai_sandbox)                                   │
 └────────────────┬───────────────────────────────────┘
                  │
 ┌────────────────┴───────────────────────────────────┐
@@ -243,7 +258,7 @@ apps/
 **Dependency Notes:**
 - This project depends on the `v2.0.0` tag of [BeamAI](https://github.com/TTalkPro/beamai) via `rebar.config`
 - Core functionality (ChatClient, LLM, SimpleAgent) is provided by BeamAI
-- This project focuses on protocol support (A2A, MCP, AG-UI), the tool system, and RAG features
+- This project focuses on protocol support (A2A, MCP, AG-UI), the tool system, RAG features, privacy masking, and command sandboxing
 
 See [DEPENDENCIES_EN.md](docs/DEPENDENCIES_EN.md) for details
 
@@ -439,10 +454,13 @@ BeamAI uses Gun as its single HTTP backend (HTTP/2 supported).
 | **beamai_core** | Core framework: ChatClient, Filter, Memory, HTTP, tools | BeamAI | [External Docs](https://github.com/TTalkPro/beamai) |
 | **beamai_llm** | LLM client: supports OpenAI, OpenAI Responses, Anthropic, DeepSeek, Zhipu, DashScope, Ollama, xAI, Moonshot/Kimi, OpenRouter, SiliconFlow | BeamAI | [External Docs](https://github.com/TTalkPro/beamai) |
 | **beamai_agent** | Agent implementation: ReAct pattern, callback system, interrupt/resume, SubAgents | BeamAI | [External Docs](https://github.com/TTalkPro/beamai) |
-| **beamai_tools** | Tool system: tool management, Middleware, security validation | Project | [README](apps/beamai_tools/README.md) |
+| **beamai_tools** | Tool system: tool management, Middleware, security validation | Project | [README](apps/beamai_tools/README_EN.md) |
 | **beamai_a2a** | A2A protocol: inter-Agent communication, server/client | Project | [README](apps/beamai_a2a/README_EN.md) |
 | **beamai_mcp** | MCP protocol: Model Context Protocol implementation | Project | [README](apps/beamai_mcp/README_EN.md) |
+| **beamai_agui** | AG-UI runtime: event orchestration, sessions, HTTP/SSE, plugins | Project | [Design (Chinese)](docs/design/agui_runtime.md) |
 | **beamai_rag** | RAG functionality: splitting, vector embeddings, similarity search, reranking, grounded generation | Project | [README](apps/beamai_rag/README_EN.md) |
+| **beamai_privacy** | Privacy masking: deterministic placeholders, rules, llama.cpp detection, streaming restore | Project | [Design](designs/privacy_sandbox.md) |
+| **beamai_sandbox** | Command sandbox: bubblewrap, approval orchestration, path guards, sandboxed shell tool | Project | [Design](designs/privacy_sandbox.md) |
 
 ## Running Examples
 
@@ -452,24 +470,34 @@ rebar3 compile
 
 # Start Shell
 rebar3 shell
+
+# Build and start the examples shell
+cd examples
+make compile
+make shell
 ```
 
 ### Example Files
 
 | File | Description | Requires LLM |
 |------|-------------|--------------|
-| `example_llm_config.erl` | LLM configuration helper module | - |
-| `example_agent.erl` | Agent basics (single-turn, multi-turn, tool calls, streaming) | Partial |
-| `example_agent_hitl.erl` | Agent Human-in-the-Loop interrupt/resume | No (Mock) |
-| `example_agent_scenarios.erl` | Agent advanced scenarios (callbacks, concurrency, Coordinator) | Partial |
-| `example_deepagent.erl` | DeepAgent planning, reflection, trace inspection | Partial |
-| `example_deepagent_tools.erl` | DeepAgent tool integration (file, shell, custom) | Yes |
-| `test_anthropic_agent.erl` | Agent and DeepAgent end-to-end tests | Yes |
-| `test_zhipu_anthropic.erl` | Zhipu Anthropic-compatible API integration tests | Yes |
+| `example_llm_config.erl` | LLM configuration helper module | No |
+| `example_agent.erl` | Agent basics: single-turn, multi-turn, plugins, and file tools | Some functions |
+| `example_agent_scenarios.erl` | Agent scenarios: cross-turn memory and plugins | Some functions |
+| `example_agui_full.erl` | Nine AG-UI walkthrough scenarios; `run/0` is offline, `live/0` uses MiniMax | `run/0`: no |
+| `example_agui_scripted.erl` | Scripted LLM for deterministic offline AG-UI event verification | No |
+| `example_agui_live.erl` | AG-UI end-to-end test with a real LLM, HTTP, SSE, and shared state | Yes |
+| `example_agui_server.erl` | Integration server for CopilotKit / AG-UI frontends | Yes |
+| `example_agui_durable.erl` | Persist pause state and chat history in DETS across BEAM restarts | Yes |
+| `example_agui_genui.erl` | Open Generative UI activity plugin example | No |
+| `test_anthropic_agent.erl` | Agent integration tests for Anthropic-compatible APIs | Yes |
+| `test_zhipu_anthropic.erl` | Integration tests for Zhipu Anthropic-compatible API | Yes |
+| `live_minimax.erl` | MiniMax API, Agent, and tool-loop live tests | Yes |
+| `live_embedding.erl` | Live test for an OpenAI-compatible embedding service | No |
 
-### Integration Tests (Agent + DeepAgent)
+### Integration Tests
 
-Use the `test_zhipu_anthropic` module for end-to-end testing of Agent and DeepAgent:
+Use the `test_zhipu_anthropic` module for end-to-end Agent testing:
 
 ```bash
 export ZHIPU_API_KEY=your_key_here
@@ -486,17 +514,15 @@ test_zhipu_anthropic:run_all().
 test_zhipu_anthropic:test_agent_simple().       %% Agent single-turn conversation
 test_zhipu_anthropic:test_agent_multi_turn().   %% Agent multi-turn (context memory)
 test_zhipu_anthropic:test_agent_with_tools().   %% Agent tool calling
-test_zhipu_anthropic:test_deepagent_simple().   %% DeepAgent simple task
-test_zhipu_anthropic:test_deepagent_planned().  %% DeepAgent planned execution
 ```
 
 ## Project Statistics
 
 | Metric | Count |
 |--------|-------|
-| **OTP Applications (Project)** | 5 |
+| **OTP Applications (Project)** | 7 |
 | **Core Dependencies (BeamAI)** | 3 |
-| **Source Modules (Project)** | ~80 |
+| **Source Modules (Project)** | 113 |
 
 **Project Applications:**
 - beamai_tools
@@ -504,6 +530,8 @@ test_zhipu_anthropic:test_deepagent_planned().  %% DeepAgent planned execution
 - beamai_mcp
 - beamai_agui
 - beamai_rag
+- beamai_privacy
+- beamai_sandbox
 
 **Core Dependencies (from BeamAI):**
 - beamai_core
@@ -541,6 +569,10 @@ rebar3 dialyzer
 ## License
 
 Apache-2.0
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for version history and API migration notes.
 
 ## Contributing
 

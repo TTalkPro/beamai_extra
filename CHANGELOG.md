@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- 同步中文与英文 README 到当前 7 个 OTP 应用：补充 `beamai_agui` 文档入口、
+  `beamai_privacy` / `beamai_sandbox` 安全扩展说明，以及 MCP modern era 默认
+  行为。
+- 修正示例清单：移除上游已删除的 DeepAgent 示例和集成用例，补齐实际存在的
+  Agent 与 AG-UI 示例及其运行要求。
+- 修正本地源码模块统计，并补充英文 README 中缺失的隐私脱敏 / 命令沙盒应用
+  结构与依赖关系。
+
 ## [2.3.0] - 2026-12-01
 
 ### Added
