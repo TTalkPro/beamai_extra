@@ -1,5 +1,31 @@
 # Changelog
 
+## [2.3.0] - 2026-12-01
+
+### Added
+
+- 新增 `beamai_privacy`：发给模型前把密钥 / 个人信息换成占位符、回来后还原。
+  内置识别规则与校验位（Luhn、身份证、IBAN、日期）、用户词 / 用户规则 / 从不脱敏、
+  中文人名启发式；占位符为 `{{KIND_xxxxxxxx}}`，由 HMAC-SHA256 派生，钥匙跨重启
+  稳定，历史消息每轮重遮字节不变。
+- `beamai_privacy_llama`：经 llama.cpp 服务（OpenAI 兼容端点）做模型识别，JSON
+  Schema 语法约束、分块、误报过滤、单槽排队、SHA-256 缓存、时限后台续读；服务
+  不可用即拦（`detector_failed`）。
+- `beamai_privacy_filter`：接入 `beamai_filter` 的 `around_chat` 与
+  `token_transform` 两个扩展点——请求侧遮蔽（消息文本、工具调用参数、工具结果）、
+  响应侧还原、token 流流式还原；按位置豁免 id、工具名、图片 / 音频部件等。
+- `beamai_privacy_restore`：容错还原（括号变形、`{{ X }}` 带空格、大小写、URL /
+  HTML / JSON 转义）与流式扣留（手写 partial 状态机）。
+- 新增 `beamai_sandbox`：Linux bubblewrap 命令沙盒。词法路径与 git 风格 glob、
+  条目式文件系统 / 网络策略、可写根与受保护名、bwrap 参数生成与探测、执行
+  （stdin EOF、合流输出、超时杀进程树）。
+- `beamai_sandbox_approval` 与 `beamai_sandbox_orchestrator`：审批策略 / 要求 /
+  会话缓存 / 拒判，编排流程为审批 → 选沙盒 → 尝试 → 拒判 → 再审批 → 裸跑重跑
+  （有 deny 条目时永不裸跑）。
+- `beamai_sandbox_path_policy` 与 `beamai_sandbox_tool`：进程内路径守卫（与子进程
+  沙盒同一份策略）、沙盒版 `shell_execute`、给文件工具包路径守卫。
+- 设计与任务文档：`designs/privacy_sandbox.md`、`tasks/privacy_sandbox.md`。
+
 ## [2.2.0] - 2026-11-29
 
 ### Added
