@@ -1,5 +1,17 @@
 # BeamAI Extra - Task List
 
+## 隐私脱敏与命令沙盒（2026-12-01）
+
+> 目标：新增 `beamai_privacy`（发给模型前脱敏、回来后还原；模型识别器只经
+> llama.cpp HTTP 调用，不内嵌）与 `beamai_sandbox`（Linux bubblewrap 命令沙盒、
+> 审批编排、路径守卫）。设计见 [designs/privacy_sandbox.md](designs/privacy_sandbox.md)，
+> 任务见 [tasks/privacy_sandbox.md](tasks/privacy_sandbox.md)。
+
+- [x] beamai_privacy：规则 / 用户词 / 人名 / llama.cpp 识别器 / 容错与流式还原 / filter
+- [x] beamai_sandbox：策略 / bwrap / 执行 / 审批编排 / 路径守卫 / 沙盒版 shell 工具
+- [x] 门禁：xref、dialyzer 干净；根目录 eunit 1053 tests / 0 failures
+- [ ] 真机 llama-server 用例（设 `BEAMAI_LLAMA_URL` 才跑；.13 上暂无 llama-server）
+
 ## MCP 2026-07-28 Modern Protocol Upgrade（2026-11-28）
 
 > 目标：将 `beamai_mcp` 升级到 MCP `2026-07-28` modern era：无 initialize/

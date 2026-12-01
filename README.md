@@ -214,9 +214,19 @@ apps/
 │   ├── Runtime        # 会话、注册表、事件编排
 │   └── HTTP           # 框架无关 HTTP 层与 Cowboy 适配
 │
-└── beamai_rag/         # RAG 功能
-    ├── Embeddings     # 向量嵌入
-    └── Vector Store   # 向量存储
+├── beamai_rag/         # RAG 功能
+│   ├── Embeddings     # 向量嵌入
+│   └── Vector Store   # 向量存储
+│
+├── beamai_privacy/     # 隐私脱敏
+│   ├── Rules          # 规则 / 用户词 / 中文人名
+│   ├── llama.cpp      # 模型识别器（HTTP）
+│   └── Filter         # around_chat 遮 / 还原 + token 流还原
+│
+└── beamai_sandbox/     # 命令沙盒
+    ├── bwrap          # Linux bubblewrap
+    ├── Orchestrator   # 审批 → 沙盒 → 拒判 → 重跑
+    └── Tools          # 沙盒版 shell_execute、文件工具路径守卫
 ```
 
 ### 依赖关系
@@ -230,7 +240,8 @@ apps/
 ┌────────────────┴────────────────────────────────────┐
 │   服务层 (本项目扩展)                               │
 │  (beamai_tools, beamai_rag, beamai_a2a,             │
-│   beamai_mcp, beamai_agui)                          │
+│   beamai_mcp, beamai_agui, beamai_privacy,          │
+│   beamai_sandbox)                                   │
 └────────────────┬────────────────────────────────────┘
                  │
 ┌────────────────┴────────────────────────────────────┐
@@ -443,6 +454,8 @@ BeamAI 使用 Gun 作为唯一 HTTP 后端（支持 HTTP/2）。
 | **beamai_a2a** | A2A 协议：Agent 间通信、服务端/客户端 | 本项目 | [README](apps/beamai_a2a/README.md) |
 | **beamai_mcp** | MCP 协议：Model Context Protocol 实现 | 本项目 | [README](apps/beamai_mcp/README.md) |
 | **beamai_rag** | RAG 功能：文档分割、向量嵌入、相似度搜索、重排序、上下文生成 | 本项目 | [README](apps/beamai_rag/README.md) |
+| **beamai_privacy** | 隐私脱敏：发给模型前把密钥 / 个人信息换成占位符、回来后还原；llama.cpp 识别器 | 本项目 | [设计](designs/privacy_sandbox.md) |
+| **beamai_sandbox** | 命令沙盒：Linux bubblewrap、审批编排、路径守卫、沙盒版 shell 工具 | 本项目 | [设计](designs/privacy_sandbox.md) |
 
 ## 运行示例
 
@@ -494,7 +507,7 @@ test_zhipu_anthropic:test_deepagent_planned().  %% DeepAgent 规划执行
 
 | 指标 | 数量 |
 |------|------|
-| **OTP 应用（本项目）** | 5 个 |
+| **OTP 应用（本项目）** | 7 个 |
 | **核心依赖（BeamAI）** | 3 个 |
 | **源代码模块（本项目）** | ~80 个 |
 
@@ -504,6 +517,8 @@ test_zhipu_anthropic:test_deepagent_planned().  %% DeepAgent 规划执行
 - beamai_mcp
 - beamai_agui
 - beamai_rag
+- beamai_privacy
+- beamai_sandbox
 
 **核心依赖（来自 BeamAI）：**
 - beamai_core
