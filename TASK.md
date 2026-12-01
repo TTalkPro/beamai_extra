@@ -1,5 +1,15 @@
 # BeamAI Extra - Task List
 
+## beamai_privacy 2.5.0：类型目录、提示词规则与新的内置类型（2026-12-01）
+
+> 目标：给 LiteGate 的「脱敏中心」（LiteGate designs/D08）提供类型目录、提示词规则、
+> 更大的用户规则上限与六类新内置类型（SSN、序列号、主目录用户名、用户名和主机名、云存储桶、加密钱包）；
+> 可选的形状替身。设计见 [designs/privacy_catalog_cues.md](designs/privacy_catalog_cues.md)，
+> 任务见 [tasks/privacy_catalog_cues.md](tasks/privacy_catalog_cues.md)。
+
+- [x] C1–C4（已实现，待发 v2.5.0）
+- [x] C5 形状替身（随 2.5.0）
+
 ## 隐私脱敏与命令沙盒（2026-12-01）
 
 > 目标：新增 `beamai_privacy`（发给模型前脱敏、回来后还原；模型识别器只经

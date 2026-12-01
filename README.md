@@ -459,7 +459,7 @@ BeamAI 使用 Gun 作为唯一 HTTP 后端（支持 HTTP/2）。
 | **beamai_mcp** | MCP 协议：Model Context Protocol 实现 | 本项目 | [README](apps/beamai_mcp/README.md) |
 | **beamai_agui** | AG-UI Runtime：事件编排、会话、HTTP/SSE、插件 | 本项目 | [README](apps/beamai_agui/README.md) |
 | **beamai_rag** | RAG 功能：文档分割、向量嵌入、相似度搜索、重排序、上下文生成 | 本项目 | [README](apps/beamai_rag/README.md) |
-| **beamai_privacy** | 隐私脱敏：发给模型前把密钥 / 个人信息换成占位符、回来后还原；llama.cpp 识别器 | 本项目 | [设计](designs/privacy_sandbox.md) |
+| **beamai_privacy** | 隐私脱敏：发给模型前把密钥 / 个人信息换成占位符、回来后还原；22 类内置类型与类型目录、提示词规则、形状替身；llama.cpp 识别器 | 本项目 | [设计](designs/privacy_sandbox.md)、[2.5.0](designs/privacy_catalog_cues.md) |
 | **beamai_sandbox** | 命令沙盒：Linux bubblewrap、审批编排、路径守卫、沙盒版 shell 工具 | 本项目 | [设计](designs/privacy_sandbox.md) |
 
 ## 运行示例

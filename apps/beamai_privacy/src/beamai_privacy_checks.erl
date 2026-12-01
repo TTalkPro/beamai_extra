@@ -6,6 +6,8 @@
 -module(beamai_privacy_checks).
 
 -export([digits/1, luhn/1, valid_date/3, cn_id/1, iban/1]).
+%% 加密钱包（2.5.0）
+-export([base58_decode/1, base58check/1, wif/1, xprv/1, bip39/1, bip39_index/1]).
 
 -define(ID_WEIGHTS, [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2]).
 -define(ID_CHECKS, <<"10X98765432">>).
@@ -91,3 +93,98 @@ iban_lengths() ->
       <<"NO">> => 15, <<"PK">> => 24, <<"PL">> => 28, <<"PT">> => 25, <<"QA">> => 29,
       <<"RO">> => 24, <<"RS">> => 22, <<"SA">> => 24, <<"SE">> => 24, <<"SI">> => 19,
       <<"SK">> => 24, <<"SM">> => 27, <<"TR">> => 26, <<"UA">> => 29}.
+
+%%====================================================================
+%% 加密钱包：Base58Check、WIF、扩展私钥、BIP-39 助记词
+%%====================================================================
+
+-define(B58, <<"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz">>).
+
+%% @doc Base58 解码；有不在字母表里的字符 ⇒ error
+-spec base58_decode(binary()) -> {ok, binary()} | error.
+base58_decode(Bin) ->
+    try
+        N = lists:foldl(fun(C, Acc) ->
+                            case binary:match(?B58, <<C>>) of
+                                {I, 1} -> Acc * 58 + I;
+                                nomatch -> throw(bad_char)
+                            end
+                        end, 0, binary_to_list(Bin)),
+        Zeros = length(lists:takewhile(fun(C) -> C =:= $1 end, binary_to_list(Bin))),
+        Body = case N of 0 -> <<>>; _ -> binary:encode_unsigned(N) end,
+        {ok, <<(binary:copy(<<0>>, Zeros))/binary, Body/binary>>}
+    catch
+        throw:bad_char -> error
+    end.
+
+%% @doc Base58Check：末 4 字节 = 前面内容两次 SHA-256 的前 4 字节 ⇒ {ok, 去掉校验的内容}
+-spec base58check(binary()) -> {ok, binary()} | error.
+base58check(Bin) ->
+    case base58_decode(Bin) of
+        {ok, Raw} when byte_size(Raw) > 4 ->
+            PL = byte_size(Raw) - 4,
+            <<Payload:PL/binary, Check:4/binary>> = Raw,
+            case crypto:hash(sha256, crypto:hash(sha256, Payload)) of
+                <<Check:4/binary, _/binary>> -> {ok, Payload};
+                _ -> error
+            end;
+        _ -> error
+    end.
+
+%% @doc 比特币 WIF 私钥：版本 0x80 + 32 字节私钥（+ 可选的压缩标记 0x01）
+-spec wif(binary()) -> boolean().
+wif(Bin) ->
+    case base58check(Bin) of
+        {ok, <<16#80, _:32/binary>>} -> true;
+        {ok, <<16#80, _:32/binary, 1>>} -> true;
+        _ -> false
+    end.
+
+%% @doc BIP-32 扩展私钥（xprv / tprv / yprv / zprv …）：78 字节，私钥部分以 0x00 开头
+-spec xprv(binary()) -> boolean().
+xprv(Bin) ->
+    case base58check(Bin) of
+        {ok, <<_Version:4/binary, _Depth, _Fp:4/binary, _Child:4/binary, _Chain:32/binary, 0, _Key:32/binary>>} -> true;
+        _ -> false
+    end.
+
+%% @doc 词 ⇒ 在 BIP-39 英文词表里的下标；不在 ⇒ undefined
+-spec bip39_index(binary()) -> non_neg_integer() | undefined.
+bip39_index(Word) ->
+    maps:get(Word, bip39_words(), undefined).
+
+%% @doc BIP-39 助记词：12 / 15 / 18 / 21 / 24 个词都在词表里且校验和对
+-spec bip39([binary()]) -> boolean().
+bip39(Words) when length(Words) =:= 12; length(Words) =:= 15; length(Words) =:= 18;
+                  length(Words) =:= 21; length(Words) =:= 24 ->
+    Idx = [bip39_index(W) || W <- Words],
+    case lists:member(undefined, Idx) of
+        true -> false;
+        false ->
+            Bits = << <<I:11>> || I <- Idx >>,
+            CS = length(Words) * 11 div 33,
+            EntBits = bit_size(Bits) - CS,
+            <<Ent:EntBits/bitstring, Check:CS>> = Bits,
+            <<Want:CS, _/bitstring>> = crypto:hash(sha256, Ent),
+            Want =:= Check
+    end;
+bip39(_) ->
+    false.
+
+%% BIP-39 英文词表（priv/bip39_english.txt，2048 词，2-clause BSD）⇒ #{词 => 下标}，persistent_term 缓存
+bip39_words() ->
+    case persistent_term:get({?MODULE, bip39}, undefined) of
+        undefined ->
+            Dir = case code:priv_dir(beamai_privacy) of
+                      {error, _} -> filename:join(filename:dirname(filename:dirname(code:which(?MODULE))), "priv");
+                      D -> D
+                  end,
+            {ok, Bin} = file:read_file(filename:join(Dir, "bip39_english.txt")),
+            Words = [W || W <- binary:split(Bin, [<<"\n">>, <<"\r">>], [global]), W =/= <<>>],
+            2048 = length(Words),
+            M = maps:from_list(lists:zip(Words, lists:seq(0, 2047))),
+            persistent_term:put({?MODULE, bip39}, M),
+            M;
+        M ->
+            M
+    end.

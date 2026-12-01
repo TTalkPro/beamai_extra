@@ -459,7 +459,7 @@ BeamAI uses Gun as its single HTTP backend (HTTP/2 supported).
 | **beamai_mcp** | MCP protocol: Model Context Protocol implementation | Project | [README](apps/beamai_mcp/README_EN.md) |
 | **beamai_agui** | AG-UI runtime: event orchestration, sessions, HTTP/SSE, plugins | Project | [Design (Chinese)](docs/design/agui_runtime.md) |
 | **beamai_rag** | RAG functionality: splitting, vector embeddings, similarity search, reranking, grounded generation | Project | [README](apps/beamai_rag/README_EN.md) |
-| **beamai_privacy** | Privacy masking: deterministic placeholders, rules, llama.cpp detection, streaming restore | Project | [Design](designs/privacy_sandbox.md) |
+| **beamai_privacy** | Privacy masking: deterministic placeholders, 22 built-in types with a catalog, cue rules, shape-preserving fakes, llama.cpp detection, streaming restore | Project | [Design](designs/privacy_sandbox.md), [2.5.0](designs/privacy_catalog_cues.md) |
 | **beamai_sandbox** | Command sandbox: bubblewrap, approval orchestration, path guards, sandboxed shell tool | Project | [Design](designs/privacy_sandbox.md) |
 
 ## Running Examples

@@ -9,6 +9,7 @@
 %%% - `zhname'：中文人名启发式（缺省 true）
 %%% - `actions'：`#{<<"KIND">> => mask | warn | block, default => mask}'
 %%% - `user'：用户词 / 规则 / 从不脱敏（见 beamai_privacy_words）
+%%% - `max_rules'：用户规则条数上限（缺省 32，至多 2048；见 beamai_privacy_words:compile/2）
 %%% - `detectors'：模型识别器列表，每个是 `fun([binary()]) -> [[span()]]'（与入参
 %%%   同序；span 的 start/end 是**字节偏移**；finder 记为 model）。llama.cpp 的
 %%%   现成实现见 beamai_privacy_llama:detector/1。
@@ -54,7 +55,7 @@ new(Opts) ->
     case beamai_privacy_placeholder:check_key(maps:get(key, Opts, undefined)) of
         {error, _} = E -> E;
         {ok, Key} ->
-            case compile_user(maps:get(user, Opts, undefined)) of
+            case compile_user(maps:get(user, Opts, undefined), maps:get(max_rules, Opts, 32)) of
                 {error, _} = E -> E;
                 {ok, User} ->
                     {ok, #{key => Key,
@@ -96,8 +97,8 @@ head_of(_Kind, Value) ->
 %% 内部 - 识别
 %%====================================================================
 
-compile_user(undefined) -> {ok, undefined};
-compile_user(Cfg) -> beamai_privacy_words:compile(Cfg).
+compile_user(undefined, _Max) -> {ok, undefined};
+compile_user(Cfg, Max) -> beamai_privacy_words:compile(Cfg, #{max_rules => Max}).
 
 detect(M, Text, ModelSpans) ->
     Taken = beamai_privacy_placeholder:ranges(Text),
