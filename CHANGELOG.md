@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.4.1] - 2026-12-01
+
+### Added
+
+- `beamai_privacy_llama:detect/3` 的第三个参数可以是选项 map：
+  `#{deadline_ms => 毫秒 | default, on_timeout => empty | error}`。`on_timeout => error`
+  时到点还有没读完的段 ⇒ `{error, {timeout, 段数}}`，调用方能区分「超时」与「确实没有」
+  （LiteGate 据此实现「超时按规则放行 / 拦下请求」的开关）。缺省 `empty` 与旧行为相同；
+  没读完的段照样在后台续读、进缓存。
+
 ## [2.4.0] - 2026-12-01
 
 ### Added

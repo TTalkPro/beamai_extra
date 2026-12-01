@@ -23,7 +23,9 @@
 %%% 槽数对齐）；同一段文字在队里只排一次。
 %%% ═══ 缓存 ═══ 按**正文 SHA-256** 存片段（偏移 / 类型），⛔ 存正文；缺省 2 万段，
 %%% 先进先出。历史消息每轮都会再来 ⇒ 每段只读一次。
-%%% ═══ 时限 ═══ 一批等 `deadline_ms'（缺省 2000；`detect/3' 可按次指定）；到点还没读完的段这一次回 []
+%%% ═══ 时限 ═══ 一批等 `deadline_ms'（缺省 2000；`detect/3' 可按次指定）；
+%%% `detect/3' 的选项 `on_timeout => error' 时到点有没读完的段 ⇒ `{error, {timeout, 段数}}'
+%%% （宿主自己决定按规则放行还是拦下；后台照样续读进缓存）；缺省 `empty' 即下面的行为：到点还没读完的段这一次回 []
 %%% （只靠规则），它们在后台接着读、进缓存，下一轮就有。⚠ 慢 ≠ 坏。
 %%% ═══ 坏了即拦 ═══ 模型调用出错（连不上、HTTP 错误）⇒ 这一批回 `{error, _}'
 %%% ⇒ beamai_privacy_mask 回 detector_failed ⇒ beamai_privacy_filter 拦下请求。
@@ -75,19 +77,31 @@ stop(Server) -> gen_server:stop(Server).
 detect(Server, Texts) ->
     detect(Server, Texts, default).
 
-%% @doc 同 detect/2，这一批最多等 DeadlineMs 毫秒（`default' = 启动时的 deadline_ms）。
-%% 宿主的时限是运行参数、可以热改时用它
--spec detect(pid(), [binary()], non_neg_integer() | default) ->
-    {ok, [[beamai_privacy_mask:span()]]} | {error, term()}.
-detect(_Server, [], _Deadline) ->
+%% @doc 同 detect/2，按次指定时限与超时行为。第三个参数：
+%% - 毫秒数 / `default'（= 启动时的 deadline_ms）：只改时限，超时行为同 detect/2；
+%% - `#{deadline_ms => 毫秒 | default, on_timeout => empty | error}'：`error' 时到点还有没读完的段 ⇒
+%%   `{error, {timeout, 没读完的段数}}'，调用方据此区分「超时」与「确实没有」。
+%% 宿主的时限是运行参数、可以热改时用它；无论哪种，没读完的段都在后台接着读、进缓存
+-spec detect(pid(), [binary()], non_neg_integer() | default | map()) ->
+    {ok, [[beamai_privacy_mask:span()]]} | {error, {timeout, pos_integer()}} | {error, term()}.
+detect(Server, Texts, Opts) when is_map(Opts) ->
+    detect_(Server, Texts, maps:get(deadline_ms, Opts, default), maps:get(on_timeout, Opts, empty));
+detect(Server, Texts, Deadline) ->
+    detect_(Server, Texts, Deadline, empty).
+
+detect_(_Server, [], _Deadline, _OnTimeout) ->
     {ok, []};
-detect(Server, Texts, Deadline0) ->
+detect_(Server, Texts, Deadline0, OnTimeout) ->
     Alias = alias([explicit_unalias]),
     try
         {Default, States} = gen_server:call(Server, {submit, Texts, Alias}, infinity),
         Deadline = case Deadline0 of default -> Default; D -> D end,
         Until = erlang:monotonic_time(millisecond) + Deadline,
-        collect(States, Alias, Until, #{})
+        case collect(States, Alias, Until, #{}) of
+            {timeout, Missing, _Got} when OnTimeout =:= error -> {error, {timeout, length(Missing)}};
+            {timeout, _Missing, Got} -> assemble(States, Got);
+            Done -> Done
+        end
     after
         unalias(Alias),
         flush_alias(Alias)
@@ -223,8 +237,8 @@ collect(States, Alias, Until, Got) ->
                 {Alias, Key, {ok, Spans}} ->
                     collect(States, Alias, Until, Got#{Key => Spans})
             after Left ->
-                %% 慢：没读完的这一次只靠规则，后台接着读
-                assemble(States, Got)
+                %% 慢：没读完的交给调用方按 on_timeout 处理（empty = 这一次只靠规则），后台接着读
+                {timeout, Missing, Got}
             end
     end.
 

@@ -66,6 +66,23 @@ per_call_deadline_test() ->
         beamai_privacy_llama:stop(L)
     end.
 
+on_timeout_error_test() ->
+    Slow = fun(_Msgs, _Opts) -> timer:sleep(300), {ok, ?U("{\"entities\":[{\"text\":\"赵敏\",\"type\":\"PERSON\"}]}")} end,
+    {ok, L} = beamai_privacy_llama:start(#{chat_fun => Slow, concurrency => 2}),
+    try
+        Texts = [?U("交给赵敏"), ?U("另一段")],
+        ?assertEqual({error, {timeout, 2}},
+                     beamai_privacy_llama:detect(L, Texts, #{deadline_ms => 50, on_timeout => error})),
+        %% 缺省 empty：同旧行为
+        ?assertEqual({ok, [[]]}, beamai_privacy_llama:detect(L, [?U("第三段文字")], #{deadline_ms => 20})),
+        %% 后台续读进缓存 ⇒ 稍后重试直接放行
+        timer:sleep(400),
+        ?assertMatch({ok, [[#{kind := <<"PERSON">>}], []]},
+                     beamai_privacy_llama:detect(L, Texts, #{deadline_ms => 50, on_timeout => error}))
+    after
+        beamai_privacy_llama:stop(L)
+    end.
+
 error_blocks_test() ->
     {ok, L} = beamai_privacy_llama:start(#{chat_fun => fun(_, _) -> {error, econnrefused} end}),
     try
