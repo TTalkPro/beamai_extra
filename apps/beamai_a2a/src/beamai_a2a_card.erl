@@ -1,344 +1,301 @@
 %%%-------------------------------------------------------------------
-%%% @doc Agent Card 模块
+%%% @doc A2A 1.0 Agent Card
 %%%
-%%% 提供 A2A Agent Card 的生成、解析和管理功能。
-%%% Agent Card 是 A2A 协议的核心发现机制，描述 Agent 的能力。
+%%% 名片就是线上 JSON map（binary key）。本模块：
+%%% - `generate/2'：从配置生成名片（可选签名）；
+%%% - `decode/1'：客户端校验对端名片；
+%%% - `select_interface/2'：按名片顺序挑第一个双方都支持的接口；
+%%% - `etag/1'、`required_extensions/1' 等辅助。
 %%%
-%%% == 功能 ==
-%%%
-%%% - 从 Agent 配置自动生成 Agent Card
-%%% - 将 Tools 转换为 Skills
-%%% - 序列化/反序列化 JSON
-%%% - 验证 Agent Card 格式
-%%%
-%%% == 使用示例 ==
+%%% == 生成配置 ==
 %%%
 %%% ```erlang
-%%% %% 从配置生成 Agent Card
-%%% Config = #{
-%%%     name => <<"inventory-agent">>,
-%%%     description => <<"库存管理 Agent">>,
-%%%     url => <<"https://example.com/a2a">>,
-%%%     tools => [CheckStockTool, ReserveItemsTool]
-%%% },
-%%% {ok, Card} = beamai_a2a_card:generate(Config).
-%%%
-%%% %% 转换为 JSON
-%%% JsonBin = beamai_a2a_card:to_json(Card).
-%%%
-%%% %% 从 JSON 解析
-%%% {ok, Card2} = beamai_a2a_card:from_json(JsonBin).
-%%% ```
-%%%
+%%% #{
+%%%     name => <<"Echo">>,                       %% 必需
+%%%     description => <<"Echoes input">>,        %% 必需
+%%%     url => <<"https://a.example.com/a2a">>,   %% 单个 JSON-RPC 接口；或给 interfaces
+%%%     interfaces => [#{url => ..., binding => jsonrpc | http_json | binary(),
+%%%                      tenant => ..., protocol_version => <<"1.0">>}],
+%%%     version => <<"1.0.0">>,
+%%%     provider => #{organization => ..., url => ...},
+%%%     documentation_url => ..., icon_url => ...,
+%%%     skills => [#{id, name, description, tags, examples, input_modes, output_modes}],
+%%%     tools => [...],                            %% 无 skills 时由工具推出技能
+%%%     default_input_modes => [<<"text/plain">>, ...],
+%%%     default_output_modes => [...],
+%%%     extensions => [#{uri, description, required, params}],
+%%%     security_schemes => #{<<"bearer">> => #{<<"httpAuthSecurityScheme">> => ...}},
+%%%     security_requirements => [#{<<"schemes">> => ...}],
+%%%     sign => #{key => ..., kid => ..., alg => <<"ES256">>}   %% 见 beamai_a2a_card_sign
+%%% }
+%%% '''
+%%% 能力（capabilities）由 server 按实际开关传入。
 %%% @end
 %%%-------------------------------------------------------------------
 -module(beamai_a2a_card).
 
-%% API 导出
 -export([
     generate/1,
-    to_json/1,
-    from_json/1,
-    from_map/1,
+    generate/2,
+    decode/1,
+    select_interface/2,
+    etag/1,
+    required_extensions/1,
+    capability/2,
     tools_to_skills/1,
-    validate/1
+    binding_name/1
 ]).
 
-%% A2A 协议版本
--define(PROTOCOL_VERSION, <<"0.3.0">>).
-
-%% 默认 MIME 类型
 -define(DEFAULT_INPUT_MODES, [<<"text/plain">>, <<"application/json">>]).
 -define(DEFAULT_OUTPUT_MODES, [<<"text/plain">>, <<"application/json">>]).
+-define(BINDINGS, [<<"JSONRPC">>, <<"HTTP+JSON">>]).
 
 %%====================================================================
-%% API
+%% 生成
 %%====================================================================
 
-%% @doc 从 Agent 配置生成 Agent Card
-%%
-%% 配置选项：
-%% - name: Agent 名称（必需）
-%% - description: Agent 描述（必需）
-%% - url: A2A 端点 URL（必需）
-%% - version: Agent 版本（可选，默认 "1.0.0"）
-%% - tools: 工具列表（可选，自动转换为 Skills）
-%% - provider: 提供者信息（可选）
-%% - capabilities: 能力配置（可选）
-%%
-%% @param Config Agent 配置
-%% @returns {ok, AgentCard} | {error, Reason}
+%% @doc 生成名片（能力取缺省：streaming / pushNotifications 开，extendedAgentCard 关）
 -spec generate(map()) -> {ok, map()} | {error, term()}.
 generate(Config) ->
+    generate(Config, #{streaming => true, push_notifications => true,
+                       extended_agent_card => false}).
+
+%% @doc 生成名片
+-spec generate(map(), map()) -> {ok, map()} | {error, term()}.
+generate(Config, Caps) ->
     try
-        %% 必需字段
-        Name = maps:get(name, Config),
-        Description = maps:get(description, Config),
-        Url = maps:get(url, Config),
-
-        %% 可选字段
-        Version = maps:get(version, Config, <<"1.0.0">>),
-        Tools = maps:get(tools, Config, []),
-        Provider = maps:get(provider, Config, undefined),
-        Capabilities = maps:get(capabilities, Config, default_capabilities()),
-
-        %% 转换工具为技能
-        Skills = tools_to_skills(Tools),
-
-        %% 构建 Agent Card
-        Card = #{
-            name => ensure_binary(Name),
-            description => ensure_binary(Description),
-            url => ensure_binary(Url),
-            version => ensure_binary(Version),
-            protocol_version => ?PROTOCOL_VERSION,
-            capabilities => Capabilities,
-            default_input_modes => ?DEFAULT_INPUT_MODES,
-            default_output_modes => ?DEFAULT_OUTPUT_MODES,
-            skills => Skills
-        },
-
-        %% 添加可选的 provider
-        Card1 = case Provider of
-            undefined -> Card;
-            _ -> Card#{provider => Provider}
+        Name = req(Config, name),
+        Description = req(Config, description),
+        Interfaces = interfaces(Config),
+        Interfaces =/= [] orelse throw({missing_required_field, url}),
+        Skills = case maps:get(skills, Config, undefined) of
+            undefined -> tools_to_skills(maps:get(tools, Config, []));
+            Ss -> [skill(S) || S <- Ss]
         end,
-
-        {ok, Card1}
-    catch
-        error:{badkey, Key} ->
-            {error, {missing_required_field, Key}};
-        _:Reason ->
-            {error, Reason}
-    end.
-
-%% @doc 将 Agent Card 转换为 JSON 字符串
-%%
-%% @param Card Agent Card map
-%% @returns JSON 二进制字符串
--spec to_json(map()) -> binary().
-to_json(Card) ->
-    JsonMap = to_map(Card),
-    beamai_utils:encode_json(JsonMap).
-
-%% @doc 从 JSON 字符串解析 Agent Card
-%%
-%% @param JsonBin JSON 二进制字符串
-%% @returns {ok, AgentCard} | {error, Reason}
--spec from_json(binary()) -> {ok, map()} | {error, term()}.
-from_json(JsonBin) ->
-    try
-        JsonMap = json:decode(JsonBin),
-        from_map(JsonMap)
-    catch
-        _:Reason ->
-            {error, {json_decode_error, Reason}}
-    end.
-
-%% @private 将内部 Agent Card 格式转换为 JSON 兼容格式
-%%
-%% 将 atom keys 转换为 binary keys，符合 A2A JSON 规范。
--spec to_map(map()) -> map().
-to_map(Card) ->
-    #{
-        <<"name">> => maps:get(name, Card),
-        <<"description">> => maps:get(description, Card),
-        <<"url">> => maps:get(url, Card),
-        <<"version">> => maps:get(version, Card, <<"1.0.0">>),
-        <<"protocolVersion">> => maps:get(protocol_version, Card, ?PROTOCOL_VERSION),
-        <<"capabilities">> => capabilities_to_map(maps:get(capabilities, Card, #{})),
-        <<"defaultInputModes">> => maps:get(default_input_modes, Card, ?DEFAULT_INPUT_MODES),
-        <<"defaultOutputModes">> => maps:get(default_output_modes, Card, ?DEFAULT_OUTPUT_MODES),
-        <<"skills">> => [skill_to_map(S) || S <- maps:get(skills, Card, [])]
-    }.
-
-%% @doc 从 JSON 格式解析为内部 Agent Card 格式
-%%
-%% 将 binary keys 转换为 atom keys。
--spec from_map(map()) -> {ok, map()} | {error, term()}.
-from_map(JsonMap) ->
-    try
-        Card = #{
-            name => maps:get(<<"name">>, JsonMap),
-            description => maps:get(<<"description">>, JsonMap),
-            url => maps:get(<<"url">>, JsonMap),
-            version => maps:get(<<"version">>, JsonMap, <<"1.0.0">>),
-            protocol_version => maps:get(<<"protocolVersion">>, JsonMap, ?PROTOCOL_VERSION),
-            capabilities => map_to_capabilities(maps:get(<<"capabilities">>, JsonMap, #{})),
-            default_input_modes => maps:get(<<"defaultInputModes">>, JsonMap, ?DEFAULT_INPUT_MODES),
-            default_output_modes => maps:get(<<"defaultOutputModes">>, JsonMap, ?DEFAULT_OUTPUT_MODES),
-            skills => [map_to_skill(S) || S <- maps:get(<<"skills">>, JsonMap, [])]
+        Card0 = #{
+            <<"name">> => bin(Name),
+            <<"description">> => bin(Description),
+            <<"supportedInterfaces">> => Interfaces,
+            <<"version">> => bin(maps:get(version, Config, <<"1.0.0">>)),
+            <<"capabilities">> => capabilities(Caps, maps:get(extensions, Config, [])),
+            <<"defaultInputModes">> => maps:get(default_input_modes, Config, ?DEFAULT_INPUT_MODES),
+            <<"defaultOutputModes">> => maps:get(default_output_modes, Config, ?DEFAULT_OUTPUT_MODES),
+            <<"skills">> => Skills
         },
-        {ok, Card}
+        Card1 = lists:foldl(fun({K, J}, Acc) -> put_opt(J, maps:get(K, Config, undefined), Acc) end,
+                            Card0,
+                            [{documentation_url, <<"documentationUrl">>},
+                             {icon_url, <<"iconUrl">>},
+                             {security_schemes, <<"securitySchemes">>},
+                             {security_requirements, <<"securityRequirements">>}]),
+        Card2 = case maps:get(provider, Config, undefined) of
+            undefined -> Card1;
+            P -> Card1#{<<"provider">> => provider(P)}
+        end,
+        case maps:get(sign, Config, undefined) of
+            undefined -> {ok, Card2};
+            SignCfg -> beamai_a2a_card_sign:sign(Card2, SignCfg)
+        end
     catch
-        error:{badkey, Key} ->
-            {error, {missing_required_field, Key}};
-        _:Reason ->
-            {error, Reason}
+        throw:Reason -> {error, Reason};
+        error:{badkey, Key} -> {error, {missing_required_field, Key}}
     end.
 
-%% @doc 将工具列表转换为技能列表
+%%====================================================================
+%% 客户端：校验 / 选接口
+%%====================================================================
+
+%% @doc 校验对端名片（JSON map 或 JSON 串）
+-spec decode(map() | binary()) -> {ok, map()} | {error, term()}.
+decode(Bin) when is_binary(Bin) ->
+    try json:decode(Bin) of
+        M when is_map(M) -> decode(M);
+        _ -> {error, invalid_agent_card}
+    catch
+        _:_ -> {error, invalid_agent_card}
+    end;
+decode(Card) when is_map(Card) ->
+    Required = [<<"name">>, <<"description">>, <<"supportedInterfaces">>, <<"version">>,
+                <<"capabilities">>, <<"defaultInputModes">>, <<"defaultOutputModes">>,
+                <<"skills">>],
+    case [K || K <- Required, not maps:is_key(K, Card)] of
+        [] ->
+            case valid_interfaces(maps:get(<<"supportedInterfaces">>, Card)) of
+                true -> {ok, Card};
+                false -> {error, {invalid_agent_card, supportedInterfaces}}
+            end;
+        Missing ->
+            {error, {invalid_agent_card, {missing_fields, Missing}}}
+    end;
+decode(_) ->
+    {error, invalid_agent_card}.
+
+%% @doc 选接口：按名片顺序取第一个绑定与版本都被客户端支持的
 %%
-%% Tool 格式（来自 beamai_agent）：
-%% #{
-%%     name => <<"tool_name">>,
-%%     description => <<"Tool description">>,
-%%     parameters => #{...}
-%% }
-%%
-%% 转换为 Skill 格式：
-%% #{
-%%     id => <<"tool_name">>,
-%%     name => <<"Tool Name">>,
-%%     description => <<"Tool description">>,
-%%     tags => [...],
-%%     examples => [...]
-%% }
+%% Opts：`bindings'（缺省 JSONRPC、HTTP+JSON）、`versions'（缺省 [1.0]）。
+-spec select_interface(map(), map()) -> {ok, map()} | {error, no_compatible_interface}.
+select_interface(Card, Opts) ->
+    Bindings = [binding_name(B) || B <- maps:get(bindings, Opts, ?BINDINGS)],
+    Versions = maps:get(versions, Opts, [beamai_a2a_types:protocol_version()]),
+    Ifaces = maps:get(<<"supportedInterfaces">>, Card, []),
+    case [I || I <- Ifaces, is_map(I),
+               lists:member(maps:get(<<"protocolBinding">>, I, undefined), Bindings),
+               lists:member(major_minor(maps:get(<<"protocolVersion">>, I, <<>>)), Versions)] of
+        [I | _] -> {ok, I};
+        [] -> {error, no_compatible_interface}
+    end.
+
+%%====================================================================
+%% 辅助
+%%====================================================================
+
+%% @doc 强 ETag（名片 JSON 的 SHA-256）
+-spec etag(map()) -> binary().
+etag(Card) ->
+    Hash = crypto:hash(sha256, beamai_utils:encode_json(Card)),
+    <<"\"", (binary:encode_hex(binary:part(Hash, 0, 16), lowercase))/binary, "\"">>.
+
+%% @doc 名片里 required = true 的扩展 URI
+-spec required_extensions(map()) -> [binary()].
+required_extensions(Card) ->
+    Exts = maps:get(<<"extensions">>, maps:get(<<"capabilities">>, Card, #{}), []),
+    [U || #{<<"uri">> := U, <<"required">> := true} <- Exts].
+
+%% @doc 名片是否声明某能力（streaming / pushNotifications / extendedAgentCard）
+-spec capability(map(), binary()) -> boolean().
+capability(Card, Key) ->
+    maps:get(Key, maps:get(<<"capabilities">>, Card, #{}), false) =:= true.
+
+%% @doc 绑定名规范化
+-spec binding_name(atom() | binary()) -> binary().
+binding_name(jsonrpc) -> <<"JSONRPC">>;
+binding_name(http_json) -> <<"HTTP+JSON">>;
+binding_name(rest) -> <<"HTTP+JSON">>;
+binding_name(grpc) -> <<"GRPC">>;
+binding_name(B) when is_binary(B) -> B.
+
+%% @doc 工具 → 技能
 -spec tools_to_skills([map()]) -> [map()].
 tools_to_skills(Tools) ->
     [tool_to_skill(T) || T <- Tools].
 
-%% @doc 验证 Agent Card 格式
-%%
-%% @param Card Agent Card
-%% @returns ok | {error, Reason}
--spec validate(map()) -> ok | {error, term()}.
-validate(Card) ->
-    RequiredFields = [name, description, url],
-    case check_required_fields(Card, RequiredFields) of
-        ok ->
-            validate_skills(maps:get(skills, Card, []));
-        Error ->
-            Error
+%%====================================================================
+%% 内部
+%%====================================================================
+
+req(Config, Key) ->
+    case maps:get(Key, Config, undefined) of
+        undefined -> throw({missing_required_field, Key});
+        V -> V
     end.
 
-%%====================================================================
-%% 内部函数
-%%====================================================================
+interfaces(Config) ->
+    case maps:get(interfaces, Config, undefined) of
+        undefined ->
+            case maps:get(url, Config, undefined) of
+                undefined -> [];
+                Url -> [interface(#{url => Url, binding => jsonrpc})]
+            end;
+        L when is_list(L) ->
+            [interface(I) || I <- L]
+    end.
 
-%% @private 默认能力配置
-default_capabilities() ->
-    #{
-        streaming => false,
-        push_notifications => false,
-        state_transition_history => true,
-        extended_agent_card => false
-    }.
+interface(I) ->
+    Base = #{
+        <<"url">> => bin(maps:get(url, I)),
+        <<"protocolBinding">> => binding_name(maps:get(binding, I, jsonrpc)),
+        <<"protocolVersion">> => maps:get(protocol_version, I, beamai_a2a_types:protocol_version())
+    },
+    put_opt(<<"tenant">>, maps:get(tenant, I, undefined), Base).
 
-%% @private 确保值为 binary
-ensure_binary(V) when is_binary(V) -> V;
-ensure_binary(V) when is_list(V) -> list_to_binary(V);
-ensure_binary(V) when is_atom(V) -> atom_to_binary(V, utf8);
-ensure_binary(V) -> V.
+capabilities(Caps, Extensions) ->
+    Base = #{
+        <<"streaming">> => maps:get(streaming, Caps, true),
+        <<"pushNotifications">> => maps:get(push_notifications, Caps, true),
+        <<"extendedAgentCard">> => maps:get(extended_agent_card, Caps, false)
+    },
+    case [extension(E) || E <- Extensions] of
+        [] -> Base;
+        Exts -> Base#{<<"extensions">> => Exts}
+    end.
 
-%% @private 将单个工具转换为技能
+extension(E) ->
+    Base = #{<<"uri">> => bin(maps:get(uri, E))},
+    B1 = put_opt(<<"description">>, maps:get(description, E, undefined), Base),
+    B2 = case maps:get(required, E, false) of
+        true -> B1#{<<"required">> => true};
+        false -> B1
+    end,
+    put_opt(<<"params">>, maps:get(params, E, undefined), B2).
+
+provider(P) ->
+    #{<<"organization">> => bin(maps:get(organization, P)),
+      <<"url">> => bin(maps:get(url, P, <<>>))}.
+
+skill(S) ->
+    Base = #{
+        <<"id">> => bin(maps:get(id, S)),
+        <<"name">> => bin(maps:get(name, S)),
+        <<"description">> => bin(maps:get(description, S, <<>>)),
+        <<"tags">> => maps:get(tags, S, [])
+    },
+    lists:foldl(fun({K, J}, Acc) -> put_opt(J, maps:get(K, S, undefined), Acc) end, Base,
+                [{examples, <<"examples">>},
+                 {input_modes, <<"inputModes">>},
+                 {output_modes, <<"outputModes">>},
+                 {security_requirements, <<"securityRequirements">>}]).
+
 tool_to_skill(Tool) ->
     Name = maps:get(name, Tool, maps:get(<<"name">>, Tool, <<"unknown">>)),
     Description = maps:get(description, Tool, maps:get(<<"description">>, Tool, <<>>)),
-
-    %% 生成人类可读的名称
-    HumanName = tool_name_to_human(Name),
-
-    %% 从描述中提取标签
-    Tags = extract_tags(Description),
-
     #{
-        id => ensure_binary(Name),
-        name => HumanName,
-        description => ensure_binary(Description),
-        tags => Tags,
-        examples => [],
-        input_modes => ?DEFAULT_INPUT_MODES,
-        output_modes => ?DEFAULT_OUTPUT_MODES
+        <<"id">> => bin(Name),
+        <<"name">> => tool_name_to_human(bin(Name)),
+        <<"description">> => bin(Description),
+        <<"tags">> => extract_tags(bin(Description))
     }.
 
-%% @private 将工具名转换为人类可读格式
-%% check_stock -> "Check Stock"
-tool_name_to_human(Name) when is_binary(Name) ->
-    Words = binary:split(Name, [<<"_">>, <<"-">>], [global]),
-    Capitalized = [capitalize(W) || W <- Words],
-    iolist_to_binary(lists:join(<<" ">>, Capitalized));
-tool_name_to_human(Name) when is_atom(Name) ->
-    tool_name_to_human(atom_to_binary(Name, utf8));
 tool_name_to_human(Name) ->
-    ensure_binary(Name).
+    Words = binary:split(Name, [<<"_">>, <<"-">>], [global]),
+    iolist_to_binary(lists:join(<<" ">>, [capitalize(W) || W <- Words])).
 
-%% @private 首字母大写
-capitalize(<<>>) -> <<>>;
-capitalize(<<First:8, Rest/binary>>) when First >= $a, First =< $z ->
-    <<(First - 32):8, Rest/binary>>;
+capitalize(<<First, Rest/binary>>) when First >= $a, First =< $z ->
+    <<(First - 32), Rest/binary>>;
 capitalize(Bin) -> Bin.
 
-%% @private 从描述中提取标签
-extract_tags(Description) when is_binary(Description) ->
-    %% 简单实现：提取常见关键词
+extract_tags(Description) ->
     Keywords = [<<"query">>, <<"search">>, <<"create">>, <<"update">>,
                 <<"delete">>, <<"get">>, <<"list">>, <<"check">>,
                 <<"reserve">>, <<"book">>, <<"cancel">>],
-    LowerDesc = string:lowercase(Description),
-    [K || K <- Keywords, binary:match(LowerDesc, K) =/= nomatch];
-extract_tags(_) ->
-    [].
+    Lower = string:lowercase(Description),
+    [K || K <- Keywords, binary:match(Lower, K) =/= nomatch].
 
-%% @private 将 Skill 转换为 JSON map
-skill_to_map(Skill) ->
-    #{
-        <<"id">> => maps:get(id, Skill),
-        <<"name">> => maps:get(name, Skill),
-        <<"description">> => maps:get(description, Skill),
-        <<"tags">> => maps:get(tags, Skill, []),
-        <<"examples">> => maps:get(examples, Skill, []),
-        <<"inputModes">> => maps:get(input_modes, Skill, ?DEFAULT_INPUT_MODES),
-        <<"outputModes">> => maps:get(output_modes, Skill, ?DEFAULT_OUTPUT_MODES)
-    }.
+valid_interfaces([_ | _] = L) ->
+    lists:all(fun(#{<<"url">> := U, <<"protocolBinding">> := B, <<"protocolVersion">> := V})
+                    when is_binary(U), is_binary(B), is_binary(V) -> true;
+                 (_) -> false
+              end, L);
+valid_interfaces(_) ->
+    false.
 
-%% @private 从 JSON map 解析 Skill
-map_to_skill(Map) ->
-    #{
-        id => maps:get(<<"id">>, Map),
-        name => maps:get(<<"name">>, Map),
-        description => maps:get(<<"description">>, Map, <<>>),
-        tags => maps:get(<<"tags">>, Map, []),
-        examples => maps:get(<<"examples">>, Map, []),
-        input_modes => maps:get(<<"inputModes">>, Map, ?DEFAULT_INPUT_MODES),
-        output_modes => maps:get(<<"outputModes">>, Map, ?DEFAULT_OUTPUT_MODES)
-    }.
+major_minor(V) when is_binary(V) ->
+    case binary:split(V, <<".">>, [global]) of
+        [Major, Minor | _] -> <<Major/binary, ".", Minor/binary>>;
+        _ -> V
+    end;
+major_minor(_) ->
+    <<>>.
 
-%% @private 将 capabilities 转换为 JSON map
-capabilities_to_map(Caps) ->
-    #{
-        <<"streaming">> => maps:get(streaming, Caps, false),
-        <<"pushNotifications">> => maps:get(push_notifications, Caps, false),
-        <<"stateTransitionHistory">> => maps:get(state_transition_history, Caps, true)
-    }.
+put_opt(_Key, undefined, M) -> M;
+put_opt(_Key, <<>>, M) -> M;
+put_opt(Key, V, M) when is_list(V); is_atom(V); is_binary(V) ->
+    M#{Key => bin_or_keep(V)};
+put_opt(Key, V, M) -> M#{Key => V}.
 
-%% @private 从 JSON map 解析 capabilities
-map_to_capabilities(Map) ->
-    #{
-        streaming => maps:get(<<"streaming">>, Map, false),
-        push_notifications => maps:get(<<"pushNotifications">>, Map, false),
-        state_transition_history => maps:get(<<"stateTransitionHistory">>, Map, true)
-    }.
+bin_or_keep(V) when is_atom(V), V =/= true, V =/= false, V =/= null -> atom_to_binary(V, utf8);
+bin_or_keep(V) -> V.
 
-%% @private 检查必需字段
-check_required_fields(_Card, []) ->
-    ok;
-check_required_fields(Card, [Field | Rest]) ->
-    case maps:is_key(Field, Card) of
-        true -> check_required_fields(Card, Rest);
-        false -> {error, {missing_required_field, Field}}
-    end.
-
-%% @private 验证技能列表
-validate_skills([]) ->
-    ok;
-validate_skills([Skill | Rest]) ->
-    case validate_skill(Skill) of
-        ok -> validate_skills(Rest);
-        Error -> Error
-    end.
-
-%% @private 验证单个技能
-validate_skill(Skill) ->
-    RequiredFields = [id, name],
-    check_required_fields(Skill, RequiredFields).
+bin(V) when is_binary(V) -> V;
+bin(V) when is_list(V) -> unicode:characters_to_binary(V);
+bin(V) when is_atom(V) -> atom_to_binary(V, utf8);
+bin(V) -> V.

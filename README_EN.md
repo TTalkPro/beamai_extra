@@ -27,7 +27,8 @@ This project depends on the `v2.0.0` tag of the [BeamAI core library](https://gi
   - SubAgent delegation and parallel execution
 
 - **Protocol Support**: A2A, MCP, and AG-UI
-  - Agent-to-Agent communication protocol
+  - Agent-to-Agent communication protocol (A2A 1.0: JSON-RPC and HTTP+JSON bindings, SSE streaming,
+    interrupted-task continuation, multiple push configs, extended cards and JWS signatures)
   - Model Context Protocol integration (defaults to the `2026-07-28` modern era; legacy mode remains opt-in)
   - Agent event-stream runtime: durable sessions, reconnects, state deltas, auth/rate limiting, and SubAgent lanes
 
@@ -207,7 +208,8 @@ apps/
 │                      # beamai_tool_human, beamai_tool_todo
 │
 ├── beamai_a2a/         # A2A protocol implementation
-│   ├── Server         # A2A server
+│   ├── Server         # registry, task processes, executor, push
+│   ├── Bindings       # JSON-RPC and HTTP+JSON (REST) bindings
 │   └── Client         # A2A client
 │
 ├── beamai_mcp/         # MCP protocol implementation
@@ -455,7 +457,7 @@ BeamAI uses Gun as its single HTTP backend (HTTP/2 supported).
 | **beamai_llm** | LLM client: supports OpenAI, OpenAI Responses, Anthropic, DeepSeek, Zhipu, DashScope, Ollama, xAI, Moonshot/Kimi, OpenRouter, SiliconFlow | BeamAI | [External Docs](https://github.com/TTalkPro/beamai) |
 | **beamai_agent** | Agent implementation: ReAct pattern, callback system, interrupt/resume, SubAgents | BeamAI | [External Docs](https://github.com/TTalkPro/beamai) |
 | **beamai_tools** | Tool system: tool management, Middleware, security validation | Project | [README](apps/beamai_tools/README_EN.md) |
-| **beamai_a2a** | A2A protocol: inter-Agent communication, server/client | Project | [README](apps/beamai_a2a/README_EN.md) |
+| **beamai_a2a** | A2A 1.0 protocol: inter-Agent communication, server/client, JSON-RPC and HTTP+JSON bindings, SSE streaming, push notifications, extended cards and JWS signatures | Project | [README](apps/beamai_a2a/README_EN.md), [design](designs/a2a_v1.md) |
 | **beamai_mcp** | MCP protocol: Model Context Protocol implementation | Project | [README](apps/beamai_mcp/README_EN.md) |
 | **beamai_agui** | AG-UI runtime: event orchestration, sessions, HTTP/SSE, plugins | Project | [Design (Chinese)](docs/design/agui_runtime.md) |
 | **beamai_rag** | RAG functionality: splitting, vector embeddings, similarity search, reranking, grounded generation | Project | [README](apps/beamai_rag/README_EN.md) |
@@ -522,7 +524,7 @@ test_zhipu_anthropic:test_agent_with_tools().   %% Agent tool calling
 |--------|-------|
 | **OTP Applications (Project)** | 7 |
 | **Core Dependencies (BeamAI)** | 3 |
-| **Source Modules (Project)** | 113 |
+| **Source Modules (Project)** | 118 |
 
 **Project Applications:**
 - beamai_tools

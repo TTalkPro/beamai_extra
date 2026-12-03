@@ -1,582 +1,596 @@
 %%%-------------------------------------------------------------------
-%%% @doc A2A JSON-RPC 方法处理器
+%%% @doc A2A 1.0 操作层（与绑定无关）
 %%%
-%%% 处理 A2A 协议定义的所有 JSON-RPC 方法。
-%%% 此模块从 beamai_a2a_server 中分离出来，专注于方法级别的业务逻辑。
+%%% 实现规范 §3 的 11 个抽象操作。入参是线上 JSON（binary key）的请求消息，
+%%% 出参是线上 JSON 结果；JSON-RPC 与 HTTP+JSON 两个绑定都落到这里。
 %%%
-%%% == 支持的方法 ==
+%%% 操作在**调用者进程**里执行：阻塞的 SendMessage 在这里订阅任务事件等待，
+%%% 流式操作返回一个 stream，由调用者用 {@link stream_next/2} 逐个取事件。
 %%%
-%%% 1. 消息发送
-%%%    - message/send: 发送消息，创建或继续任务
+%%% 返回：
+%%% - `{ok, Result}'：结果 JSON；
+%%% - `{stream, Stream}'：SendStreamingMessage / SubscribeToTask；
+%%% - `{error, beamai_a2a_errors:error()}'。
 %%%
-%%% 2. 任务管理
-%%%    - tasks/get: 获取任务状态
-%%%    - tasks/cancel: 取消任务
-%%%
-%%% 3. Push 通知配置
-%%%    - tasks/pushNotificationConfig/set: 设置 webhook 配置
-%%%    - tasks/pushNotificationConfig/get: 获取 webhook 配置
-%%%    - tasks/pushNotificationConfig/delete: 删除 webhook 配置
-%%%
-%%% == 设计原则 ==
-%%%
-%%% 1. 方法处理器不持有状态，通过参数接收和返回状态
-%%% 2. 返回统一的 {ok, Response, State} 或 {error, Reason, State} 格式
-%%% 3. 所有错误都以 JSON-RPC 格式返回
-%%%
+%%% 请求上下文 ReqCtx（由 HTTP 层填）：
+%%% ```
+%%% #{owner => binary(),            %% 认证主体（缺省 anonymous）
+%%%   authenticated => boolean(),   %% 是否经过认证（扩展名片要求）
+%%%   extensions => [binary()],     %% 客户端声明启用的扩展
+%%%   version => binary()}          %% 协商后的协议版本
+%%% '''
 %%% @end
 %%%-------------------------------------------------------------------
 -module(beamai_a2a_handler).
 
-%% API 导出
--export([dispatch/3]).
+-export([
+    handle/4,
+    call/3,
+    stream_next/2,
+    stream_close/1
+]).
 
--include_lib("beamai_core/include/beamai_common.hrl").
+-type operation() :: send_message
+                   | send_streaming_message
+                   | get_task
+                   | list_tasks
+                   | cancel_task
+                   | subscribe_to_task
+                   | create_push_config
+                   | get_push_config
+                   | list_push_configs
+                   | delete_push_config
+                   | get_extended_agent_card.
+
+-opaque stream() :: #{
+    task := pid(),
+    task_id := binary(),
+    mode := send | subscribe,
+    queue := [map()],
+    closing := boolean(),
+    monitor := reference()
+}.
+
+-type result() :: {ok, map()} | {stream, stream()} | {error, beamai_a2a_errors:error()}.
+
+-export_type([operation/0, stream/0, result/0]).
+
+-define(DEFAULT_PAGE_SIZE, 50).
+-define(MAX_PAGE_SIZE, 100).
 
 %%====================================================================
-%% 请求分发
+%% API
 %%====================================================================
 
-%% @doc 分发 JSON-RPC 请求到对应的处理器
+%% @doc 执行一个操作
+-spec handle(beamai_a2a_server:server(), operation(), map(), map()) -> result().
+handle(Server, Op, Params, ReqCtx) when is_map(Params) ->
+    Config = beamai_a2a_server:config(Server),
+    Ctx = ReqCtx#{server => Server, config => Config},
+    try
+        dispatch(Op, Params, Ctx)
+    catch
+        throw:{a2a_error, _, _, _} = Err -> {error, Err}
+    end;
+handle(_Server, _Op, _Params, _ReqCtx) ->
+    {error, beamai_a2a_errors:new(invalid_params, <<"params must be an object">>)}.
+
+%% @doc 进程内直接调用（匿名主体，适合测试与嵌入）
+-spec call(beamai_a2a_server:server(), operation(), map()) -> result().
+call(Server, Op, Params) ->
+    handle(Server, Op, Params, #{owner => <<"anonymous">>, authenticated => false,
+                                 extensions => [], version => beamai_a2a_types:protocol_version()}).
+
+%% @doc 取流里的下一个 StreamResponse
 %%
-%% @param Method 方法名（binary）
-%% @param Params 参数 map
-%% @param Context 请求上下文 #{id, tasks, contexts, agent_config}
-%% @returns {ok, Response, NewContext} | {error, Reason, NewContext}
--spec dispatch(binary(), map(), map()) -> {ok, map(), map()} | {error, term(), map()}.
-dispatch(Method, Params, Context) ->
-    Id = maps:get(id, Context, null),
-    case Method of
-        <<"message/send">> ->
-            handle_message_send(Id, Params, Context);
-        <<"tasks/get">> ->
-            handle_tasks_get(Id, Params, Context);
-        <<"tasks/cancel">> ->
-            handle_tasks_cancel(Id, Params, Context);
-        <<"tasks/pushNotificationConfig/set">> ->
-            handle_push_config_set(Id, Params, Context);
-        <<"tasks/pushNotificationConfig/get">> ->
-            handle_push_config_get(Id, Params, Context);
-        <<"tasks/pushNotificationConfig/delete">> ->
-            handle_push_config_delete(Id, Params, Context);
-        _ ->
-            %% 方法不存在
-            Response = make_error_response(Id, -32601, <<"Method not found">>,
-                                          #{<<"method">> => Method}),
-            {ok, Response, Context}
+%% 返回 `{event, StreamResponse, Stream}'、`done'（流结束，已退订）或
+%% `{timeout, Stream}'（Timeout 内没有事件，调用者可发保活后继续）。
+-spec stream_next(stream(), timeout()) -> {event, map(), stream()} | done | {timeout, stream()}.
+stream_next(#{queue := [E | Q]} = S, _Timeout) ->
+    {event, E, S#{queue := Q}};
+stream_next(#{closing := true} = S, _Timeout) ->
+    stream_close(S),
+    done;
+stream_next(#{task_id := Id, mode := Mode, monitor := Ref} = S, Timeout) ->
+    receive
+        {a2a_task_event, Id, Kind, Event, State} ->
+            Closing = Kind =:= status_update andalso ends_stream(Mode, State),
+            {event, beamai_a2a_convert:stream_response(Kind, Event), S#{closing := Closing}};
+        {'DOWN', Ref, process, _, _} ->
+            flush_events(Id),
+            done
+    after Timeout ->
+        {timeout, S}
     end.
 
+%% @doc 提前关闭流（退订并清掉邮箱里残留的事件）
+-spec stream_close(stream()) -> ok.
+stream_close(#{task := Pid, task_id := Id, monitor := Ref}) ->
+    beamai_a2a_task:unsubscribe(Pid),
+    erlang:demonitor(Ref, [flush]),
+    flush_events(Id).
+
 %%====================================================================
-%% message/send 处理
+%% 分派
 %%====================================================================
 
-%% @private 处理 message/send 方法
-%%
-%% 根据参数决定：
-%% - 创建新任务（无 taskId 和 contextId）
-%% - 在上下文中继续任务（有 contextId，无 taskId）
-%% - 继续指定任务（有 taskId）
-%%
-%% @param Id JSON-RPC 请求 ID
-%% @param Params 请求参数
-%% @param Context 请求上下文
-%% @returns {ok, Response, NewContext}
--spec handle_message_send(term(), map(), map()) -> {ok, map(), map()}.
-handle_message_send(Id, Params, Context) ->
-    Message = maps:get(<<"message">>, Params, #{}),
-    TaskId = maps:get(<<"taskId">>, Params, undefined),
-    ContextId = maps:get(<<"contextId">>, Params, undefined),
+dispatch(send_message, P, Ctx) -> send_message(P, Ctx, blocking);
+dispatch(send_streaming_message, P, Ctx) ->
+    require_capability(streaming, Ctx),
+    send_message(P, Ctx, streaming);
+dispatch(get_task, P, Ctx) -> get_task(P, Ctx);
+dispatch(list_tasks, P, Ctx) -> list_tasks(P, Ctx);
+dispatch(cancel_task, P, Ctx) -> cancel_task(P, Ctx);
+dispatch(subscribe_to_task, P, Ctx) ->
+    require_capability(streaming, Ctx),
+    subscribe_to_task(P, Ctx);
+dispatch(create_push_config, P, Ctx) -> create_push_config(P, Ctx);
+dispatch(get_push_config, P, Ctx) -> get_push_config(P, Ctx);
+dispatch(list_push_configs, P, Ctx) -> list_push_configs(P, Ctx);
+dispatch(delete_push_config, P, Ctx) -> delete_push_config(P, Ctx);
+dispatch(get_extended_agent_card, _P, Ctx) -> get_extended_agent_card(Ctx);
+dispatch(Op, _P, _Ctx) ->
+    throw(beamai_a2a_errors:new(method_not_found, <<"unknown operation">>, #{operation => Op})).
 
-    case {TaskId, ContextId} of
-        {undefined, undefined} ->
-            %% 创建新任务（无上下文）
-            create_and_execute_task(Id, Message, undefined, Context);
-        {undefined, _} ->
-            %% 有 contextId，检查是否存在待继续的任务
-            case find_input_required_task(ContextId, Context) of
-                {ok, ExistingTaskId, TaskPid} ->
-                    %% 继续 input_required 状态的任务
-                    continue_input_required_task(Id, ExistingTaskId, TaskPid, Message, Context);
-                not_found ->
-                    %% 在现有上下文中创建新任务
-                    create_and_execute_task(Id, Message, ContextId, Context)
-            end;
-        {_, _} ->
-            %% 有 taskId，继续现有任务
-            continue_task(Id, TaskId, Message, Context)
-    end.
+%%====================================================================
+%% SendMessage / SendStreamingMessage
+%%====================================================================
 
-%% @private 创建并执行新任务
-create_and_execute_task(Id, Message, ContextId, Context) ->
-    Tasks = maps:get(tasks, Context, #{}),
-    Contexts = maps:get(contexts, Context, #{}),
-    AgentConfig = maps:get(agent_config, Context, #{}),
-
-    %% 创建 Task 进程
-    TaskOpts = #{
-        message => beamai_a2a_convert:normalize_message(Message),
-        context_id => ContextId
+send_message(Params, #{server := Server, config := Config} = Ctx, Mode) ->
+    Req = case beamai_a2a_convert:decode_send_request(Params) of
+        {ok, R} -> R;
+        {error, {invalid_params, D}} -> throw(beamai_a2a_errors:new(invalid_params, D))
+    end,
+    check_content_types(Req, Config),
+    Msg = maps:get(message, Req),
+    Scope = scope(Ctx, maps:get(tenant, Req)),
+    {TaskPid, TaskId, ContextId, History} =
+        case maps:get(<<"taskId">>, Msg, undefined) of
+            undefined -> new_task(Server, Msg, Req, Scope);
+            Tid -> continue_task(Server, Tid, Msg, Scope)
+        end,
+    case maps:get(push_config, Req) of
+        undefined -> ok;
+        PushCfg -> do_create_push(TaskId, PushCfg, Ctx)
+    end,
+    Waiting = Mode =:= streaming orelse not maps:get(return_immediately, Req),
+    Snapshot = case Waiting of
+        true -> subscribe(TaskPid);
+        false -> undefined
+    end,
+    ExecCtx = #{
+        task_id => TaskId,
+        context_id => ContextId,
+        message => Msg,
+        history => History,
+        extensions => maps:get(extensions, Ctx, []),
+        tenant => maps:get(tenant, Scope),
+        owner => maps:get(owner, Scope),
+        metadata => maps:get(metadata, Req),
+        accepted_output_modes => maps:get(accepted_output_modes, Req),
+        agent_config => maps:get(agent_config, Config)
     },
-    {ok, TaskPid} = beamai_a2a_task:start_link(TaskOpts),
-
-    %% 监控 Task 进程（由调用者负责）
-    erlang:monitor(process, TaskPid),
-
-    %% 获取 Task ID
-    {ok, TaskId} = beamai_a2a_task:get_id(TaskPid),
-
-    %% 更新状态映射
-    NewTasks = maps:put(TaskId, TaskPid, Tasks),
-    NewContexts = case ContextId of
-        undefined -> Contexts;
-        _ ->
-            ExistingTasks = maps:get(ContextId, Contexts, []),
-            maps:put(ContextId, [TaskId | ExistingTasks], Contexts)
-    end,
-
-    %% 异步执行任务
-    spawn_link(fun() -> execute_task(TaskPid, AgentConfig) end),
-
-    %% 立即返回 Task
-    {ok, Task} = beamai_a2a_task:get(TaskPid),
-
-    Response = make_success_response(Id, beamai_a2a_convert:task_to_json(Task)),
-    NewContext = Context#{tasks => NewTasks, contexts => NewContexts},
-
-    {ok, Response, NewContext}.
-
-%% @private 继续现有任务
-continue_task(Id, TaskId, Message, Context) ->
-    Tasks = maps:get(tasks, Context, #{}),
-
-    case maps:get(TaskId, Tasks, undefined) of
-        undefined ->
-            %% 任务不存在
-            Response = make_error_response(Id, -32001, <<"Task not found">>,
-                                          #{<<"taskId">> => TaskId}),
-            {ok, Response, Context};
-        TaskPid ->
-            %% 检查任务状态是否允许继续
-            {ok, CurrentTask} = beamai_a2a_task:get(TaskPid),
-            CurrentStatus = maps:get(state, maps:get(status, CurrentTask, #{}), undefined),
-
-            case CurrentStatus of
-                input_required ->
-                    continue_input_required_task(Id, TaskId, TaskPid, Message, Context);
-                working ->
-                    %% 任务正在执行，不能继续
-                    Response = make_error_response(Id, -32004, <<"Task is still running">>,
-                                                  #{<<"taskId">> => TaskId, <<"status">> => <<"working">>}),
-                    {ok, Response, Context};
-                Terminal when Terminal =:= completed; Terminal =:= failed; Terminal =:= canceled ->
-                    %% 任务已终止，不能继续
-                    Response = make_error_response(Id, -32003, <<"Task already terminated">>,
-                                                  #{<<"taskId">> => TaskId, <<"status">> => atom_to_binary(Terminal, utf8)}),
-                    {ok, Response, Context};
-                _ ->
-                    %% 其他状态（submitted），可以继续
-                    do_continue_task(Id, TaskPid, Message, Context)
-            end
-    end.
-
-%% @private 查找上下文中处于 input_required 状态的任务
-find_input_required_task(ContextId, Context) ->
-    Contexts = maps:get(contexts, Context, #{}),
-    Tasks = maps:get(tasks, Context, #{}),
-
-    case maps:get(ContextId, Contexts, []) of
-        [] ->
-            not_found;
-        TaskIds ->
-            %% 遍历上下文中的任务，找到 input_required 状态的
-            find_input_required_in_list(TaskIds, Tasks)
-    end.
-
-%% @private 在任务列表中查找 input_required 状态的任务
-find_input_required_in_list([], _Tasks) ->
-    not_found;
-find_input_required_in_list([TaskId | Rest], Tasks) ->
-    case maps:get(TaskId, Tasks, undefined) of
-        undefined ->
-            find_input_required_in_list(Rest, Tasks);
-        TaskPid ->
-            {ok, Task} = beamai_a2a_task:get(TaskPid),
-            Status = maps:get(state, maps:get(status, Task, #{}), undefined),
-            case Status of
-                input_required ->
-                    {ok, TaskId, TaskPid};
-                _ ->
-                    find_input_required_in_list(Rest, Tasks)
-            end
-    end.
-
-%% @private 继续 input_required 状态的任务
-continue_input_required_task(Id, _TaskId, TaskPid, Message, Context) ->
-    AgentConfig = maps:get(agent_config, Context, #{}),
-
-    %% 添加用户消息
-    ok = beamai_a2a_task:add_message(TaskPid, beamai_a2a_convert:normalize_message(Message)),
-
-    %% 更新状态为 working
-    ok = beamai_a2a_task:update_status(TaskPid, working),
-
-    %% 异步继续执行
-    spawn_link(fun() -> execute_task(TaskPid, AgentConfig) end),
-
-    %% 返回更新后的 Task
-    {ok, Task} = beamai_a2a_task:get(TaskPid),
-
-    Response = make_success_response(Id, beamai_a2a_convert:task_to_json(Task)),
-    {ok, Response, Context}.
-
-%% @private 执行任务继续
-do_continue_task(Id, TaskPid, Message, Context) ->
-    AgentConfig = maps:get(agent_config, Context, #{}),
-
-    %% 添加消息并继续执行
-    ok = beamai_a2a_task:add_message(TaskPid, beamai_a2a_convert:normalize_message(Message)),
-
-    %% 更新状态为 working
-    ok = beamai_a2a_task:update_status(TaskPid, working),
-
-    %% 异步继续执行
-    spawn_link(fun() -> execute_task(TaskPid, AgentConfig) end),
-
-    %% 返回更新后的 Task
-    {ok, Task} = beamai_a2a_task:get(TaskPid),
-
-    Response = make_success_response(Id, beamai_a2a_convert:task_to_json(Task)),
-    {ok, Response, Context}.
-
-%%====================================================================
-%% tasks/get 处理
-%%====================================================================
-
-%% @private 处理 tasks/get 方法
-%%
-%% @param Id JSON-RPC 请求 ID
-%% @param Params 请求参数（需要 taskId）
-%% @param Context 请求上下文
-%% @returns {ok, Response, Context}
--spec handle_tasks_get(term(), map(), map()) -> {ok, map(), map()}.
-handle_tasks_get(Id, Params, Context) ->
-    TaskId = maps:get(<<"taskId">>, Params, undefined),
-    Tasks = maps:get(tasks, Context, #{}),
-
-    case TaskId of
-        undefined ->
-            Response = make_error_response(Id, -32602, <<"Missing required parameter: taskId">>, #{}),
-            {ok, Response, Context};
-        _ ->
-            case maps:get(TaskId, Tasks, undefined) of
-                undefined ->
-                    Response = make_error_response(Id, -32001, <<"Task not found">>,
-                                                  #{<<"taskId">> => TaskId}),
-                    {ok, Response, Context};
-                TaskPid ->
-                    {ok, Task} = beamai_a2a_task:get(TaskPid),
-                    Response = make_success_response(Id, beamai_a2a_convert:task_to_json(Task)),
-                    {ok, Response, Context}
-            end
-    end.
-
-%%====================================================================
-%% tasks/cancel 处理
-%%====================================================================
-
-%% @private 处理 tasks/cancel 方法
-%%
-%% @param Id JSON-RPC 请求 ID
-%% @param Params 请求参数（需要 taskId）
-%% @param Context 请求上下文
-%% @returns {ok, Response, Context}
--spec handle_tasks_cancel(term(), map(), map()) -> {ok, map(), map()}.
-handle_tasks_cancel(Id, Params, Context) ->
-    TaskId = maps:get(<<"taskId">>, Params, undefined),
-    Tasks = maps:get(tasks, Context, #{}),
-
-    case TaskId of
-        undefined ->
-            Response = make_error_response(Id, -32602, <<"Missing required parameter: taskId">>, #{}),
-            {ok, Response, Context};
-        _ ->
-            case maps:get(TaskId, Tasks, undefined) of
-                undefined ->
-                    Response = make_error_response(Id, -32001, <<"Task not found">>,
-                                                  #{<<"taskId">> => TaskId}),
-                    {ok, Response, Context};
-                TaskPid ->
-                    case beamai_a2a_task:cancel(TaskPid) of
-                        ok ->
-                            {ok, Task} = beamai_a2a_task:get(TaskPid),
-                            Response = make_success_response(Id, beamai_a2a_convert:task_to_json(Task)),
-                            {ok, Response, Context};
-                        {error, Reason} ->
-                            Response = make_error_response(Id, -32003, <<"Cannot cancel task">>,
-                                                          #{<<"reason">> => format_error(Reason)}),
-                            {ok, Response, Context}
-                    end
-            end
-    end.
-
-%%====================================================================
-%% Push 通知配置处理
-%%====================================================================
-
-%% @private 处理 tasks/pushNotificationConfig/set 方法
-%%
-%% @param Id JSON-RPC 请求 ID
-%% @param Params 请求参数（需要 taskId 和 pushNotificationConfig）
-%% @param Context 请求上下文
-%% @returns {ok, Response, Context}
--spec handle_push_config_set(term(), map(), map()) -> {ok, map(), map()}.
-handle_push_config_set(Id, Params, Context) ->
-    TaskId = maps:get(<<"taskId">>, Params, undefined),
-    WebhookConfig = maps:get(<<"pushNotificationConfig">>, Params, #{}),
-    Tasks = maps:get(tasks, Context, #{}),
-
-    case TaskId of
-        undefined ->
-            Response = make_error_response(Id, -32602, <<"Missing required parameter: taskId">>, #{}),
-            {ok, Response, Context};
-        _ ->
-            %% 验证任务存在
-            case maps:get(TaskId, Tasks, undefined) of
-                undefined ->
-                    Response = make_error_response(Id, -32001, <<"Task not found">>,
-                                                  #{<<"taskId">> => TaskId}),
-                    {ok, Response, Context};
-                _ ->
-                    %% 注册 webhook
-                    Config = normalize_webhook_config(WebhookConfig),
-                    case beamai_a2a_push:register(TaskId, Config) of
-                        ok ->
-                            Response = make_success_response(Id, #{
-                                <<"taskId">> => TaskId,
-                                <<"pushNotificationConfig">> => webhook_config_to_json(Config)
-                            }),
-                            {ok, Response, Context};
-                        {error, Reason} ->
-                            Response = make_error_response(Id, -32005, <<"Failed to set push notification config">>,
-                                                          #{<<"reason">> => format_error(Reason)}),
-                            {ok, Response, Context}
-                    end
-            end
-    end.
-
-%% @private 处理 tasks/pushNotificationConfig/get 方法
-%%
-%% @param Id JSON-RPC 请求 ID
-%% @param Params 请求参数（需要 taskId）
-%% @param Context 请求上下文
-%% @returns {ok, Response, Context}
--spec handle_push_config_get(term(), map(), map()) -> {ok, map(), map()}.
-handle_push_config_get(Id, Params, Context) ->
-    TaskId = maps:get(<<"taskId">>, Params, undefined),
-
-    case TaskId of
-        undefined ->
-            Response = make_error_response(Id, -32602, <<"Missing required parameter: taskId">>, #{}),
-            {ok, Response, Context};
-        _ ->
-            case beamai_a2a_push:get_config(TaskId) of
-                {ok, Config} ->
-                    Response = make_success_response(Id, #{
-                        <<"taskId">> => TaskId,
-                        <<"pushNotificationConfig">> => Config
-                    }),
-                    {ok, Response, Context};
-                {error, not_found} ->
-                    Response = make_error_response(Id, -32006, <<"Push notification config not found">>,
-                                                  #{<<"taskId">> => TaskId}),
-                    {ok, Response, Context}
-            end
-    end.
-
-%% @private 处理 tasks/pushNotificationConfig/delete 方法
-%%
-%% @param Id JSON-RPC 请求 ID
-%% @param Params 请求参数（需要 taskId）
-%% @param Context 请求上下文
-%% @returns {ok, Response, Context}
--spec handle_push_config_delete(term(), map(), map()) -> {ok, map(), map()}.
-handle_push_config_delete(Id, Params, Context) ->
-    TaskId = maps:get(<<"taskId">>, Params, undefined),
-
-    case TaskId of
-        undefined ->
-            Response = make_error_response(Id, -32602, <<"Missing required parameter: taskId">>, #{}),
-            {ok, Response, Context};
-        _ ->
-            case beamai_a2a_push:unregister(TaskId) of
-                ok ->
-                    Response = make_success_response(Id, #{
-                        <<"taskId">> => TaskId,
-                        <<"deleted">> => true
-                    }),
-                    {ok, Response, Context};
-                {error, not_found} ->
-                    Response = make_error_response(Id, -32006, <<"Push notification config not found">>,
-                                                  #{<<"taskId">> => TaskId}),
-                    {ok, Response, Context}
-            end
-    end.
-
-%%====================================================================
-%% 任务执行
-%%====================================================================
-
-%% @private 执行任务
-%%
-%% Note: dialyzer may report false positives here due to cross-module
-%% success typing analysis of beamai_agent:new/1 and beamai_agent:run/2.
--dialyzer({no_match, [execute_task/2, execute_with_agent/2]}).
-execute_task(TaskPid, AgentConfig) ->
-    %% 更新状态为 working
-    ok = beamai_a2a_task:update_status(TaskPid, working),
-
-    %% 获取任务 ID 和发送 working 通知
-    {ok, TaskId} = beamai_a2a_task:get_id(TaskPid),
-    {ok, WorkingTask} = beamai_a2a_task:get(TaskPid),
-    notify_task_update(TaskId, WorkingTask),
-
-    %% 获取任务消息
-    Messages = maps:get(messages, WorkingTask, []),
-
-    %% 提取用户输入
-    UserInput = extract_user_input(Messages),
-
-    %% 使用 beamai_agent 执行
-    case execute_with_agent(UserInput, AgentConfig) of
-        {ok, Result} ->
-            %% 创建 Artifact
-            Artifact = #{
-                name => <<"response">>,
-                parts => [#{kind => text, text => Result}]
-            },
-            ok = beamai_a2a_task:add_artifact(TaskPid, Artifact),
-            ok = beamai_a2a_task:update_status(TaskPid, completed),
-            %% 发送 completed 通知
-            {ok, CompletedTask} = beamai_a2a_task:get(TaskPid),
-            notify_task_update(TaskId, CompletedTask);
+    case beamai_a2a_executor:start(TaskPid, maps:get(executor, Config), ExecCtx) of
+        ok -> ok;
         {error, Reason} ->
-            ErrorMsg = #{
-                role => agent,
-                parts => [#{kind => text, text => format_error(Reason)}]
-            },
-            ok = beamai_a2a_task:update_status(TaskPid, {failed, ErrorMsg}),
-            %% 发送 failed 通知
-            {ok, FailedTask} = beamai_a2a_task:get(TaskPid),
-            notify_task_update(TaskId, FailedTask)
-    end.
-
-%% @private 从消息列表提取用户输入
-extract_user_input([]) -> <<>>;
-extract_user_input(Messages) ->
-    %% 获取最后一条用户消息
-    UserMessages = [M || M <- Messages, maps:get(role, M, undefined) =:= user],
-    case UserMessages of
-        [] -> <<>>;
-        _ ->
-            LastMsg = lists:last(UserMessages),
-            Parts = maps:get(parts, LastMsg, []),
-            extract_text_from_parts(Parts)
-    end.
-
-%% @private 从 Parts 提取文本
-extract_text_from_parts([]) -> <<>>;
-extract_text_from_parts([#{kind := text, text := Text} | _]) -> Text;
-extract_text_from_parts([_ | Rest]) -> extract_text_from_parts(Rest).
-
-%% @private 使用 Agent 执行任务
-execute_with_agent(Input, AgentConfig) ->
-    case beamai_agent:new(AgentConfig) of
-        {ok, Agent} ->
-            case beamai_agent:run(Agent, Input) of
-                {ok, #{content := Content}, _NewAgent} ->
-                    {ok, Content};
-                {error, Reason} ->
-                    {error, Reason}
-            end;
-        {error, Reason} ->
-            {error, {agent_create_failed, Reason}}
-    end.
-
-%% @private 发送任务状态通知
-notify_task_update(TaskId, Task) ->
-    %% 异步发送通知，不阻塞主流程
-    spawn(fun() ->
-        beamai_a2a_push:notify_async(TaskId, Task)
-    end),
-    ok.
-
-%%====================================================================
-%% 响应构建
-%%====================================================================
-
-%% @private 构建成功响应
-make_success_response(Id, Result) ->
-    #{
-        <<"jsonrpc">> => <<"2.0">>,
-        <<"id">> => Id,
-        <<"result">> => Result
-    }.
-
-%% @private 构建错误响应
-make_error_response(Id, Code, Message, Data) ->
-    Error = case maps:size(Data) of
-        0 -> #{<<"code">> => Code, <<"message">> => Message};
-        _ -> #{<<"code">> => Code, <<"message">> => Message, <<"data">> => Data}
+            Waiting andalso beamai_a2a_task:unsubscribe(TaskPid),
+            flush_events(TaskId),
+            throw(beamai_a2a_errors:new(unsupported_operation,
+                                        <<"task cannot accept a message now">>,
+                                        #{taskId => TaskId, reason => Reason}))
     end,
-    #{
-        <<"jsonrpc">> => <<"2.0">>,
-        <<"id">> => Id,
-        <<"error">> => Error
-    }.
+    HistLen = maps:get(history_length, Req),
+    case Mode of
+        streaming ->
+            First = beamai_a2a_convert:stream_response(
+                      task, beamai_a2a_convert:encode_task(Snapshot, #{history_length => HistLen})),
+            {stream, new_stream(TaskPid, TaskId, send, [First])};
+        blocking when Waiting ->
+            Timeout = maps:get(blocking_timeout, Config),
+            wait_settled(TaskPid, TaskId, Timeout),
+            task_result(TaskPid, HistLen);
+        blocking ->
+            task_result(TaskPid, HistLen)
+    end.
 
-%%====================================================================
-%% 工具函数（使用公共模块）
-%%====================================================================
-
-%% @private 格式化错误（委托给公共模块）
-format_error(Reason) ->
-    beamai_a2a_utils:format_error(Reason).
-
-%% @private 规范化 webhook 配置
-normalize_webhook_config(Config) ->
-    #{
-        url => maps:get(<<"url">>, Config, undefined),
-        token => maps:get(<<"token">>, Config, undefined),
-        events => normalize_webhook_events(maps:get(<<"events">>, Config, all)),
-        retry_count => maps:get(<<"retryCount">>, Config, 3)
-    }.
-
-%% @private 规范化 webhook 事件列表（安全版本）
-%%
-%% 使用 beamai_a2a_types 的安全转换函数，防止 atom 表耗尽攻击。
-%% 无效事件会被过滤掉。
-normalize_webhook_events(all) -> all;
-normalize_webhook_events(<<"all">>) -> all;
-normalize_webhook_events(Events) when is_list(Events) ->
-    ValidEvents = [beamai_a2a_types:binary_to_push_event(E) || E <- Events, is_binary(E)],
-    %% 过滤掉 undefined（无效事件）
-    [E || E <- ValidEvents, E =/= undefined];
-normalize_webhook_events(_) -> all.
-
-%% @private 将 webhook 配置转换为 JSON
-webhook_config_to_json(Config) ->
-    Base = #{
-        <<"url">> => maps:get(url, Config),
-        <<"retryCount">> => maps:get(retry_count, Config, 3)
+new_task(Server, Msg, Req, Scope) ->
+    ContextId = case maps:get(<<"contextId">>, Msg, undefined) of
+        undefined -> beamai_id:gen_id(<<"ctx">>);
+        C -> C
+    end,
+    Opts = #{
+        context_id => ContextId,
+        owner => maps:get(owner, Scope),
+        tenant => maps:get(tenant, Scope),
+        metadata => maps:get(metadata, Req),
+        message => Msg
     },
-    %% 隐藏 token
-    WithToken = case maps:get(token, Config, undefined) of
-        undefined -> Base;
-        _ -> Base#{<<"token">> => <<"***">>}
-    end,
-    %% 添加事件
-    Events = maps:get(events, Config, all),
-    case Events of
-        all -> WithToken#{<<"events">> => <<"all">>};
-        _ -> WithToken#{<<"events">> => [atom_to_binary(E, utf8) || E <- Events]}
+    case beamai_a2a_server:create_task(Server, Opts) of
+        {ok, TaskId, Pid} ->
+            {Pid, TaskId, ContextId, [Msg#{<<"taskId">> => TaskId, <<"contextId">> => ContextId}]};
+        {error, Reason} ->
+            throw(beamai_a2a_errors:new(internal_error, <<"failed to create task">>,
+                                        #{reason => Reason}))
     end.
+
+continue_task(Server, TaskId, Msg, Scope) ->
+    Pid = lookup(Server, TaskId, Scope),
+    Snap = snapshot(Pid, TaskId),
+    #{context_id := Ctx, state := State} = Snap,
+    case maps:get(<<"contextId">>, Msg, Ctx) of
+        Ctx -> ok;
+        _ -> throw(beamai_a2a_errors:new(invalid_params,
+                                         <<"message.contextId does not match the task's contextId">>))
+    end,
+    beamai_a2a_types:is_terminal_state(State) andalso
+        throw(beamai_a2a_errors:new(unsupported_operation,
+                                    <<"task is in a terminal state">>,
+                                    #{taskId => TaskId,
+                                      state => beamai_a2a_types:task_state_to_binary(State)})),
+    case beamai_a2a_task:add_message(Pid, Msg) of
+        ok -> ok;
+        {error, _} -> throw(task_not_found(TaskId))
+    end,
+    Stamped = Msg#{<<"taskId">> => TaskId, <<"contextId">> => Ctx},
+    {Pid, TaskId, Ctx, maps:get(history, Snap) ++ [Stamped]}.
+
+check_content_types(Req, Config) ->
+    OutModes = maps:get(output_modes, Config),
+    case maps:get(accepted_output_modes, Req) of
+        [] -> ok;
+        Accepted ->
+            Compatible = lists:member(<<"*/*">>, Accepted) orelse
+                         lists:member(<<"*/*">>, OutModes) orelse
+                         lists:any(fun(M) -> lists:member(M, OutModes) end, Accepted),
+            Compatible orelse
+                throw(beamai_a2a_errors:new(content_type_not_supported,
+                                            <<"none of acceptedOutputModes is supported">>,
+                                            #{supported => OutModes}))
+    end,
+    InModes = maps:get(input_modes, Config),
+    Parts = maps:get(<<"parts">>, maps:get(message, Req)),
+    Bad = [MT || #{<<"mediaType">> := MT} <- Parts,
+                 not media_type_accepted(MT, InModes)],
+    case Bad of
+        [] -> ok;
+        [MT | _] ->
+            throw(beamai_a2a_errors:new(content_type_not_supported,
+                                        <<"unsupported input media type: ", MT/binary>>,
+                                        #{supported => InModes}))
+    end.
+
+media_type_accepted(MT, Modes) ->
+    lists:member(<<"*/*">>, Modes) orelse lists:member(MT, Modes) orelse
+        case binary:split(MT, <<"/">>) of
+            [Type, _] -> lists:member(<<Type/binary, "/*">>, Modes);
+            _ -> false
+        end.
+
+wait_settled(Pid, TaskId, Timeout) ->
+    Ref = erlang:monitor(process, Pid),
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    wait_loop(TaskId, Ref, Deadline),
+    erlang:demonitor(Ref, [flush]),
+    beamai_a2a_task:unsubscribe(Pid),
+    flush_events(TaskId).
+
+wait_loop(TaskId, Ref, Deadline) ->
+    Left = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {a2a_task_event, TaskId, status_update, _Ev, State} ->
+            case beamai_a2a_types:is_terminal_state(State) orelse
+                 beamai_a2a_types:is_interrupted_state(State) of
+                true -> ok;
+                false -> wait_loop(TaskId, Ref, Deadline)
+            end;
+        {a2a_task_event, TaskId, _, _, _} ->
+            wait_loop(TaskId, Ref, Deadline);
+        {'DOWN', Ref, process, _, _} ->
+            ok
+    after Left ->
+        ok
+    end.
+
+task_result(Pid, HistLen) ->
+    case beamai_a2a_task:get(Pid) of
+        {ok, Snap} ->
+            Task = beamai_a2a_convert:encode_task(Snap, #{history_length => HistLen}),
+            {ok, beamai_a2a_convert:send_message_response(task, Task)};
+        {error, _} ->
+            throw(beamai_a2a_errors:new(internal_error, <<"task disappeared">>))
+    end.
+
+%%====================================================================
+%% GetTask / ListTasks / CancelTask / SubscribeToTask
+%%====================================================================
+
+get_task(P, #{server := Server} = Ctx) ->
+    TaskId = req_string(P, <<"id">>),
+    HistLen = opt_nonneg_int(P, <<"historyLength">>),
+    Pid = lookup(Server, TaskId, scope(Ctx, tenant(P))),
+    {ok, beamai_a2a_convert:encode_task(snapshot(Pid, TaskId), #{history_length => HistLen})}.
+
+list_tasks(P, #{server := Server} = Ctx) ->
+    PageSize = case opt_int(P, <<"pageSize">>) of
+        undefined -> ?DEFAULT_PAGE_SIZE;
+        N when N >= 1, N =< ?MAX_PAGE_SIZE -> N;
+        _ -> throw(beamai_a2a_errors:new(invalid_params, <<"pageSize must be between 1 and 100">>))
+    end,
+    StatusFilter = case maps:get(<<"status">>, P, undefined) of
+        undefined -> any;
+        <<"TASK_STATE_UNSPECIFIED">> -> any;
+        <<>> -> any;
+        S ->
+            case beamai_a2a_types:binary_to_task_state(S) of
+                undefined -> throw(beamai_a2a_errors:new(invalid_params, <<"invalid status">>));
+                St -> St
+            end
+    end,
+    After = case maps:get(<<"statusTimestampAfter">>, P, undefined) of
+        undefined -> undefined;
+        TsBin ->
+            case beamai_a2a_types:iso8601_to_timestamp(TsBin) of
+                {ok, Ms} -> Ms;
+                {error, _} ->
+                    throw(beamai_a2a_errors:new(invalid_params,
+                                                <<"statusTimestampAfter must be an ISO 8601 timestamp">>))
+            end
+    end,
+    CtxFilter = case maps:get(<<"contextId">>, P, undefined) of
+        C when is_binary(C), C =/= <<>> -> C;
+        _ -> any
+    end,
+    HistLen = opt_nonneg_int(P, <<"historyLength">>),
+    IncludeArtifacts = case beamai_a2a_convert:decode_bool(maps:get(<<"includeArtifacts">>, P, false)) of
+        {ok, B} -> B;
+        error -> throw(beamai_a2a_errors:new(invalid_params, <<"includeArtifacts must be a boolean">>))
+    end,
+    Offset = case decode_page_token(maps:get(<<"pageToken">>, P, undefined)) of
+        {ok, O} -> O;
+        error -> throw(beamai_a2a_errors:new(invalid_params, <<"invalid pageToken">>))
+    end,
+    Snaps = [Snap || {_Id, Pid} <- beamai_a2a_server:list(Server, scope(Ctx, tenant(P))),
+                     {ok, Snap} <- [beamai_a2a_task:get(Pid)],
+                     matches(Snap, CtxFilter, StatusFilter, After)],
+    Sorted = lists:sort(fun(A, B) ->
+        {maps:get(status_timestamp, A), maps:get(id, A)} >=
+            {maps:get(status_timestamp, B), maps:get(id, B)}
+    end, Snaps),
+    Total = length(Sorted),
+    Page = lists:sublist(Sorted, Offset + 1, PageSize),
+    Next = case Offset + PageSize < Total of
+        true -> encode_page_token(Offset + PageSize);
+        false -> <<>>
+    end,
+    Opts = #{history_length => HistLen, include_artifacts => IncludeArtifacts},
+    {ok, #{
+        <<"tasks">> => [beamai_a2a_convert:encode_task(S, Opts) || S <- Page],
+        <<"nextPageToken">> => Next,
+        <<"pageSize">> => PageSize,
+        <<"totalSize">> => Total
+    }}.
+
+matches(Snap, CtxFilter, StatusFilter, After) ->
+    (CtxFilter =:= any orelse maps:get(context_id, Snap) =:= CtxFilter) andalso
+    (StatusFilter =:= any orelse maps:get(state, Snap) =:= StatusFilter) andalso
+    (After =:= undefined orelse maps:get(status_timestamp, Snap) >= After).
+
+cancel_task(P, #{server := Server} = Ctx) ->
+    TaskId = req_string(P, <<"id">>),
+    Pid = lookup(Server, TaskId, scope(Ctx, tenant(P))),
+    case beamai_a2a_task:cancel(Pid) of
+        ok ->
+            {ok, beamai_a2a_convert:encode_task(snapshot(Pid, TaskId))};
+        {error, not_cancelable} ->
+            #{state := State} = snapshot(Pid, TaskId),
+            throw(beamai_a2a_errors:new(task_not_cancelable, <<"task cannot be canceled">>,
+                                        #{taskId => TaskId,
+                                          state => beamai_a2a_types:task_state_to_binary(State)}));
+        {error, task_not_found} ->
+            throw(task_not_found(TaskId))
+    end.
+
+subscribe_to_task(P, #{server := Server} = Ctx) ->
+    TaskId = req_string(P, <<"id">>),
+    Pid = lookup(Server, TaskId, scope(Ctx, tenant(P))),
+    Snap = subscribe(Pid),
+    case beamai_a2a_types:is_terminal_state(maps:get(state, Snap)) of
+        true ->
+            beamai_a2a_task:unsubscribe(Pid),
+            flush_events(TaskId),
+            throw(beamai_a2a_errors:new(unsupported_operation,
+                                        <<"cannot subscribe to a task in a terminal state">>,
+                                        #{taskId => TaskId}));
+        false ->
+            First = beamai_a2a_convert:stream_response(task, beamai_a2a_convert:encode_task(Snap)),
+            {stream, new_stream(Pid, TaskId, subscribe, [First])}
+    end.
+
+%%====================================================================
+%% 推送配置
+%%====================================================================
+
+create_push_config(P, #{server := Server} = Ctx) ->
+    require_capability(push_notifications, Ctx),
+    TaskId = req_string(P, <<"taskId">>),
+    _ = lookup(Server, TaskId, scope(Ctx, tenant(P))),
+    Cfg = case beamai_a2a_convert:decode_push_config(P) of
+        {ok, C} -> C;
+        {error, {invalid_params, D}} -> throw(beamai_a2a_errors:new(invalid_params, D))
+    end,
+    {ok, beamai_a2a_convert:encode_push_config(do_create_push(TaskId, Cfg, Ctx))}.
+
+do_create_push(TaskId, Cfg, #{config := Config} = Ctx) ->
+    require_capability(push_notifications, Ctx),
+    Opts = #{max_configs => maps:get(max_push_configs, Config),
+             allow_private => maps:get(allow_private_webhooks, Config)},
+    case beamai_a2a_push:create(TaskId, Cfg, Opts) of
+        {ok, Created} ->
+            Created;
+        {error, {invalid_webhook_url, Why}} ->
+            throw(beamai_a2a_errors:new(invalid_params, <<"invalid webhook url: ", Why/binary>>));
+        {error, too_many_configs} ->
+            throw(beamai_a2a_errors:new(invalid_params,
+                                        <<"too many push notification configs for this task">>));
+        {error, Reason} ->
+            throw(beamai_a2a_errors:new(internal_error, <<"failed to store push config">>,
+                                        #{reason => Reason}))
+    end.
+
+get_push_config(P, #{server := Server} = Ctx) ->
+    require_capability(push_notifications, Ctx),
+    TaskId = req_string(P, <<"taskId">>),
+    Id = req_string(P, <<"id">>),
+    _ = lookup(Server, TaskId, scope(Ctx, tenant(P))),
+    case beamai_a2a_push:get(TaskId, Id) of
+        {ok, Cfg} -> {ok, beamai_a2a_convert:encode_push_config(Cfg)};
+        {error, not_found} ->
+            throw(beamai_a2a_errors:new(task_not_found, <<"push notification config not found">>,
+                                        #{taskId => TaskId, id => Id}))
+    end.
+
+list_push_configs(P, #{server := Server} = Ctx) ->
+    require_capability(push_notifications, Ctx),
+    TaskId = req_string(P, <<"taskId">>),
+    _ = lookup(Server, TaskId, scope(Ctx, tenant(P))),
+    case beamai_a2a_push:list(TaskId, opt_int(P, <<"pageSize">>),
+                              maps:get(<<"pageToken">>, P, undefined)) of
+        {ok, Cfgs, Next} ->
+            {ok, #{<<"configs">> => [beamai_a2a_convert:encode_push_config(C) || C <- Cfgs],
+                   <<"nextPageToken">> => Next}};
+        {error, invalid_page_token} ->
+            throw(beamai_a2a_errors:new(invalid_params, <<"invalid pageToken">>))
+    end.
+
+delete_push_config(P, #{server := Server} = Ctx) ->
+    require_capability(push_notifications, Ctx),
+    TaskId = req_string(P, <<"taskId">>),
+    Id = req_string(P, <<"id">>),
+    _ = lookup(Server, TaskId, scope(Ctx, tenant(P))),
+    ok = beamai_a2a_push:delete(TaskId, Id),
+    {ok, #{}}.
+
+%%====================================================================
+%% GetExtendedAgentCard
+%%====================================================================
+
+get_extended_agent_card(#{config := Config} = Ctx) ->
+    case maps:get(extended_agent_card, maps:get(capabilities, Config), false) of
+        false ->
+            throw(beamai_a2a_errors:new(unsupported_operation,
+                                        <<"extended agent card is not supported">>));
+        true ->
+            maps:get(authenticated, Ctx, false) orelse
+                throw(beamai_a2a_errors:new(unauthenticated,
+                                            <<"extended agent card requires authentication">>)),
+            case maps:get(extended_card, Config, undefined) of
+                undefined ->
+                    throw(beamai_a2a_errors:new(extended_agent_card_not_configured,
+                                                <<"extended agent card is not configured">>));
+                Card ->
+                    {ok, Card}
+            end
+    end.
+
+%%====================================================================
+%% 内部
+%%====================================================================
+
+require_capability(Cap, #{config := Config}) ->
+    case maps:get(Cap, maps:get(capabilities, Config), false) of
+        true -> ok;
+        false when Cap =:= push_notifications ->
+            throw(beamai_a2a_errors:new(push_notification_not_supported,
+                                        <<"push notifications are not supported">>));
+        false ->
+            throw(beamai_a2a_errors:new(unsupported_operation,
+                                        <<"streaming is not supported">>))
+    end.
+
+scope(Ctx, Tenant) ->
+    #{owner => maps:get(owner, Ctx, <<"anonymous">>), tenant => Tenant}.
+
+tenant(P) ->
+    case maps:get(<<"tenant">>, P, undefined) of
+        T when is_binary(T), T =/= <<>> -> T;
+        _ -> undefined
+    end.
+
+lookup(Server, TaskId, Scope) ->
+    case beamai_a2a_server:lookup(Server, TaskId, Scope) of
+        {ok, Pid} -> Pid;
+        {error, not_found} -> throw(task_not_found(TaskId))
+    end.
+
+snapshot(Pid, TaskId) ->
+    case beamai_a2a_task:get(Pid) of
+        {ok, Snap} -> Snap;
+        {error, _} -> throw(task_not_found(TaskId))
+    end.
+
+subscribe(Pid) ->
+    case beamai_a2a_task:subscribe(Pid) of
+        {ok, Snap} -> Snap;
+        {error, _} -> throw(beamai_a2a_errors:new(task_not_found, <<"Task not found">>))
+    end.
+
+task_not_found(TaskId) ->
+    beamai_a2a_errors:new(task_not_found, <<"Task not found">>, #{taskId => TaskId}).
+
+new_stream(Pid, TaskId, Mode, Queue) ->
+    #{task => Pid, task_id => TaskId, mode => Mode, queue => Queue,
+      closing => false, monitor => erlang:monitor(process, Pid)}.
+
+ends_stream(send, State) ->
+    beamai_a2a_types:is_terminal_state(State) orelse beamai_a2a_types:is_interrupted_state(State);
+ends_stream(subscribe, State) ->
+    beamai_a2a_types:is_terminal_state(State).
+
+flush_events(TaskId) ->
+    receive
+        {a2a_task_event, TaskId, _, _, _} -> flush_events(TaskId)
+    after 0 ->
+        ok
+    end.
+
+req_string(P, Key) ->
+    case maps:get(Key, P, undefined) of
+        V when is_binary(V), V =/= <<>> -> V;
+        _ -> throw(beamai_a2a_errors:new(invalid_params,
+                                         <<Key/binary, " is required and must be a non-empty string">>))
+    end.
+
+opt_int(P, Key) ->
+    case maps:get(Key, P, undefined) of
+        undefined -> undefined;
+        null -> undefined;
+        V ->
+            case beamai_a2a_convert:decode_int(V) of
+                {ok, N} -> N;
+                error -> throw(beamai_a2a_errors:new(invalid_params, <<Key/binary, " must be an integer">>))
+            end
+    end.
+
+opt_nonneg_int(P, Key) ->
+    case opt_int(P, Key) of
+        N when is_integer(N), N < 0 ->
+            throw(beamai_a2a_errors:new(invalid_params, <<Key/binary, " must not be negative">>));
+        Other -> Other
+    end.
+
+encode_page_token(N) ->
+    base64:encode(<<"o:", (integer_to_binary(N))/binary>>, #{mode => urlsafe, padding => false}).
+
+decode_page_token(undefined) -> {ok, 0};
+decode_page_token(<<>>) -> {ok, 0};
+decode_page_token(Token) when is_binary(Token) ->
+    try base64:decode(Token, #{mode => urlsafe, padding => false}) of
+        <<"o:", N/binary>> ->
+            case binary_to_integer(N) of
+                I when I >= 0 -> {ok, I};
+                _ -> error
+            end;
+        _ -> error
+    catch _:_ -> error
+    end;
+decode_page_token(_) -> error.

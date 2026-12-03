@@ -1,11 +1,12 @@
 {application, beamai_a2a, [
-    {description, "A2A (Agent-to-Agent) Protocol Implementation"},
+    {description, "A2A (Agent-to-Agent) Protocol 1.0 Implementation"},
     {vsn, "2.5.0"},
     {registered, [beamai_a2a_sup, beamai_a2a_task_sup, beamai_a2a_card_cache, beamai_a2a_push, beamai_a2a_auth, beamai_a2a_rate_limit]},
     {applications, [
         kernel,
         stdlib,
         crypto,
+        public_key,
         beamai_core,
         beamai_agent,
         %% Cowboy 是可选依赖（见下方 optional_applications），
@@ -18,37 +19,40 @@
     {env, []},
     {mod, {beamai_a2a_app, []}},
     {modules, [
-        %% 应用和监督者
+        %% 应用与监督
         beamai_a2a_app,
         beamai_a2a_sup,
         beamai_a2a_task_sup,
 
-        %% 类型和工具
+        %% 协议数据与错误
         beamai_a2a_types,
+        beamai_a2a_convert,
+        beamai_a2a_errors,
         beamai_a2a_jsonrpc,
-        beamai_a2a_convert,      %% JSON 转换工具
+        beamai_a2a_utils,
 
-        %% 核心服务器
-        beamai_a2a_server,
-        beamai_a2a_handler,      %% 方法处理器
-        beamai_a2a_middleware,   %% 认证限流中间件
+        %% 服务端
+        beamai_a2a_server,       %% 注册表
+        beamai_a2a_handler,      %% 11 个操作（绑定无关）
+        beamai_a2a_task,         %% 任务进程
+        beamai_a2a_executor,     %% 执行器契约
+        beamai_a2a_push,         %% 推送通知
+        beamai_a2a_middleware,   %% 认证与限流
 
-        %% HTTP 层（框架无关）
-        beamai_a2a_http_handler,     %% HTTP 请求处理器
+        %% HTTP 层
+        beamai_a2a_http_handler,     %% 框架无关
+        beamai_a2a_rest,             %% HTTP+JSON 路由
         beamai_a2a_cowboy_handler,   %% Cowboy 适配器（可选）
 
-        %% 任务管理
-        beamai_a2a_task,
-
-        %% Card 相关
+        %% 名片
         beamai_a2a_card,
+        beamai_a2a_card_sign,
         beamai_a2a_card_cache,
 
-        %% 客户端和推送
+        %% 客户端
         beamai_a2a_client,
-        beamai_a2a_push,
 
-        %% 安全模块
+        %% 安全
         beamai_a2a_auth,
         beamai_a2a_rate_limit
     ]},

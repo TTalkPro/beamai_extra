@@ -1,5 +1,17 @@
 # BeamAI Extra - Task List
 
+## beamai_a2a 升级到 A2A 1.0（2026-12-02）
+
+> 目标：把 `beamai_a2a` 从旧的 0.2/0.3 之前写法整体升级到 A2A **1.0.0**（以
+> `specification/a2a.proto` 为准）：1.0 数据模型、PascalCase 方法、JSON-RPC 与 HTTP+JSON
+> 两种绑定、SSE 流式与重订阅、ListTasks、多份推送配置、`A2A-Version` / `A2A-Extensions`
+> 协商、多租户、调用者隔离、名片 `supportedInterfaces` / 扩展名片 / JWS 签名。
+> 不做 gRPC 与 0.3 兼容。设计见 [designs/a2a_v1.md](designs/a2a_v1.md)，
+> 任务见 [tasks/a2a_v1.md](tasks/a2a_v1.md)。
+
+- [x] V1–V12 全部完成（随 v2.6.0 发布）；顺带修掉旧 Cowboy 适配器"每请求新起 server、跨请求查不到任务"
+- [x] 测试：beamai_a2a 单元 + 真 Cowboy 端到端（两种绑定各跑一遍）
+
 ## beamai_privacy 2.5.0：类型目录、提示词规则与新的内置类型（2026-12-01）
 
 > 目标：给 LiteGate 的「脱敏中心」（LiteGate designs/D08）提供类型目录、提示词规则、

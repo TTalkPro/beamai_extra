@@ -1,121 +1,51 @@
 %%%-------------------------------------------------------------------
-%%% @doc A2A 协议类型定义
+%%% @doc A2A 1.0 基础类型
 %%%
-%%% 定义 A2A 协议中使用的所有数据类型，包括：
-%%% - Agent Card（代理卡片）
-%%% - Skill（技能）
-%%% - Task（任务）和状态
-%%% - Message（消息）和 Part（内容部分）
-%%% - Artifact（产出物）
+%%% A2A 1.0 以 `specification/a2a.proto' 为准，JSON 形式按 ProtoJSON：
+%%% 字段 camelCase，枚举写 proto 名（`TASK_STATE_COMPLETED'、`ROLE_USER'），
+%%% 时间戳是 ISO 8601 UTC 毫秒串。
 %%%
-%%% == 设计原则 ==
+%%% 内部约定：
+%%% - 任务状态用 atom（便于模式匹配），线上一律走本模块转换；
+%%% - Message / Part / Artifact 在内部就是线上 JSON map（binary key），
+%%%   入口处由 {@link beamai_a2a_convert} 校验；
+%%% - 时间戳内部是毫秒整数，出线时转 ISO 8601。
 %%%
-%%% 1. 内部使用 atom 作为 key（性能和模式匹配）
-%%% 2. 外部 JSON 使用 binary key
-%%% 3. 提供类型转换函数
-%%%
+%%% 所有 binary → atom 的转换都走白名单，未知值返回 `undefined'，
+%%% 不会创建新 atom。
 %%% @end
 %%%-------------------------------------------------------------------
 -module(beamai_a2a_types).
 
-%% 类型导出
 -export_type([
-    %% Agent Card
-    agent_card/0,
-    skill/0,
-    capability/0,
-    provider/0,
-
-    %% Task
-    task/0,
-    task_id/0,
     task_state/0,
-    task_status/0,
-    context_id/0,
-
-    %% Message
-    message/0,
-    message_id/0,
     role/0,
-    part/0,
-    text_part/0,
-    file_part/0,
-    data_part/0,
-
-    %% Artifact
-    artifact/0,
-    artifact_id/0
+    task_id/0,
+    context_id/0,
+    json/0
 ]).
 
-%% API 导出
 -export([
-    %% Task 状态转换
-    binary_to_task_state/1,
+    %% 任务状态
     task_state_to_binary/1,
+    binary_to_task_state/1,
+    task_states/0,
     is_terminal_state/1,
+    is_interrupted_state/1,
 
-    %% Role 转换
-    binary_to_role/1,
+    %% 角色
     role_to_binary/1,
+    binary_to_role/1,
 
-    %% Part kind 转换
-    binary_to_part_kind/1,
-    part_kind_to_binary/1,
+    %% 时间戳
+    timestamp_to_iso8601/1,
+    iso8601_to_timestamp/1,
+    now_ms/0,
 
-    %% Push 事件转换（安全版本）
-    binary_to_push_event/1,
-    push_event_to_binary/1,
-    is_valid_push_event/1
+    %% 协议常量
+    protocol_version/0,
+    a2a_domain/0
 ]).
-
-%%====================================================================
-%% 类型定义
-%%====================================================================
-
-%% Agent Card 类型
--type agent_card() :: #{
-    name := binary(),
-    description := binary(),
-    url := binary(),
-    version => binary(),
-    protocol_version => binary(),
-    provider => provider(),
-    capabilities => capability(),
-    default_input_modes => [binary()],
-    default_output_modes => [binary()],
-    skills => [skill()],
-    security_schemes => map(),
-    security => [map()]
-}.
-
-%% 技能定义
--type skill() :: #{
-    id := binary(),
-    name := binary(),
-    description := binary(),
-    tags => [binary()],
-    examples => [binary()],
-    input_modes => [binary()],
-    output_modes => [binary()]
-}.
-
-%% 能力定义
--type capability() :: #{
-    streaming => boolean(),
-    push_notifications => boolean(),
-    state_transition_history => boolean(),
-    extended_agent_card => boolean()
-}.
-
-%% 提供者信息
--type provider() :: #{
-    organization := binary(),
-    url => binary()
-}.
-
-%% Task 类型
--type task_id() :: binary().
--type context_id() :: binary().
 
 -type task_state() :: submitted
                     | working
@@ -126,104 +56,50 @@
                     | canceled
                     | rejected.
 
--type task_status() :: #{
-    state := task_state(),
-    message => message(),
-    timestamp => non_neg_integer()
-}.
-
--type task() :: #{
-    id := task_id(),
-    context_id => context_id(),
-    status := task_status(),
-    history => [task_status()],
-    artifacts => [artifact()],
-    metadata => map(),
-    created_at => non_neg_integer(),
-    updated_at => non_neg_integer()
-}.
-
-%% Message 类型
--type message_id() :: binary().
 -type role() :: user | agent.
+-type task_id() :: binary().
+-type context_id() :: binary().
+-type json() :: #{binary() => term()}.
 
--type message() :: #{
-    message_id => message_id(),
-    role := role(),
-    parts := [part()],
-    metadata => map()
-}.
-
-%% Part 类型
--type text_part() :: #{
-    kind := text,
-    text := binary()
-}.
-
--type file_part() :: #{
-    kind := file,
-    file := #{
-        name := binary(),
-        mime_type => binary(),
-        bytes => binary(),
-        uri => binary()
-    }
-}.
-
--type data_part() :: #{
-    kind := data,
-    data := map() | list()
-}.
-
--type part() :: text_part() | file_part() | data_part().
-
-%% Artifact 类型
--type artifact_id() :: binary().
-
--type artifact() :: #{
-    artifact_id := artifact_id(),
-    name := binary(),
-    description => binary(),
-    parts := [part()],
-    metadata => map()
-}.
+-define(PROTOCOL_VERSION, <<"1.0">>).
+-define(A2A_DOMAIN, <<"a2a-protocol.org">>).
 
 %%====================================================================
-%% Task 状态转换
+%% 任务状态
 %%====================================================================
 
-%% Task 状态映射表
--define(TASK_STATES_MAP, #{
-    <<"submitted">> => submitted,
-    <<"working">> => working,
-    <<"input-required">> => input_required,
-    <<"auth-required">> => auth_required,
-    <<"completed">> => completed,
-    <<"failed">> => failed,
-    <<"canceled">> => canceled,
-    <<"rejected">> => rejected
-}).
-
-%% @doc 将 binary 转换为 task_state atom
--spec binary_to_task_state(binary()) -> task_state().
-binary_to_task_state(Bin) ->
-    maps:get(Bin, ?TASK_STATES_MAP, submitted).
-
-%% @doc 将 task_state atom 转换为 binary
+%% @doc 任务状态 atom → proto 枚举名
 -spec task_state_to_binary(task_state()) -> binary().
-task_state_to_binary(submitted) -> <<"submitted">>;
-task_state_to_binary(working) -> <<"working">>;
-task_state_to_binary(input_required) -> <<"input-required">>;
-task_state_to_binary(auth_required) -> <<"auth-required">>;
-task_state_to_binary(completed) -> <<"completed">>;
-task_state_to_binary(failed) -> <<"failed">>;
-task_state_to_binary(canceled) -> <<"canceled">>;
-task_state_to_binary(rejected) -> <<"rejected">>;
-task_state_to_binary(_) -> <<"submitted">>.
+task_state_to_binary(submitted) -> <<"TASK_STATE_SUBMITTED">>;
+task_state_to_binary(working) -> <<"TASK_STATE_WORKING">>;
+task_state_to_binary(input_required) -> <<"TASK_STATE_INPUT_REQUIRED">>;
+task_state_to_binary(auth_required) -> <<"TASK_STATE_AUTH_REQUIRED">>;
+task_state_to_binary(completed) -> <<"TASK_STATE_COMPLETED">>;
+task_state_to_binary(failed) -> <<"TASK_STATE_FAILED">>;
+task_state_to_binary(canceled) -> <<"TASK_STATE_CANCELED">>;
+task_state_to_binary(rejected) -> <<"TASK_STATE_REJECTED">>.
 
-%% @doc 判断是否为终态
+%% @doc proto 枚举名 → 任务状态 atom
 %%
-%% 终态的任务不可重启，需要创建新任务。
+%% `TASK_STATE_UNSPECIFIED' 与未知值都返回 `undefined'。
+-spec binary_to_task_state(term()) -> task_state() | undefined.
+binary_to_task_state(<<"TASK_STATE_SUBMITTED">>) -> submitted;
+binary_to_task_state(<<"TASK_STATE_WORKING">>) -> working;
+binary_to_task_state(<<"TASK_STATE_INPUT_REQUIRED">>) -> input_required;
+binary_to_task_state(<<"TASK_STATE_AUTH_REQUIRED">>) -> auth_required;
+binary_to_task_state(<<"TASK_STATE_COMPLETED">>) -> completed;
+binary_to_task_state(<<"TASK_STATE_FAILED">>) -> failed;
+binary_to_task_state(<<"TASK_STATE_CANCELED">>) -> canceled;
+binary_to_task_state(<<"TASK_STATE_REJECTED">>) -> rejected;
+binary_to_task_state(_) -> undefined.
+
+%% @doc 全部任务状态
+-spec task_states() -> [task_state()].
+task_states() ->
+    [submitted, working, input_required, auth_required,
+     completed, failed, canceled, rejected].
+
+%% @doc 是否终态（不再接受消息）
 -spec is_terminal_state(task_state()) -> boolean().
 is_terminal_state(completed) -> true;
 is_terminal_state(failed) -> true;
@@ -231,96 +107,68 @@ is_terminal_state(canceled) -> true;
 is_terminal_state(rejected) -> true;
 is_terminal_state(_) -> false.
 
+%% @doc 是否中断态（等待客户端补充输入或授权）
+-spec is_interrupted_state(task_state()) -> boolean().
+is_interrupted_state(input_required) -> true;
+is_interrupted_state(auth_required) -> true;
+is_interrupted_state(_) -> false.
+
 %%====================================================================
-%% Role 转换
+%% 角色
 %%====================================================================
 
-%% @doc 将 binary 转换为 role atom
--spec binary_to_role(binary()) -> role().
-binary_to_role(<<"user">>) -> user;
-binary_to_role(<<"agent">>) -> agent;
-binary_to_role(_) -> user.
-
-%% @doc 将 role atom 转换为 binary
+%% @doc 角色 atom → proto 枚举名
 -spec role_to_binary(role()) -> binary().
-role_to_binary(user) -> <<"user">>;
-role_to_binary(agent) -> <<"agent">>;
-role_to_binary(_) -> <<"user">>.
+role_to_binary(user) -> <<"ROLE_USER">>;
+role_to_binary(agent) -> <<"ROLE_AGENT">>.
+
+%% @doc proto 枚举名 → 角色 atom（未知返回 undefined）
+-spec binary_to_role(term()) -> role() | undefined.
+binary_to_role(<<"ROLE_USER">>) -> user;
+binary_to_role(<<"ROLE_AGENT">>) -> agent;
+binary_to_role(_) -> undefined.
 
 %%====================================================================
-%% Part Kind 转换
+%% 时间戳
 %%====================================================================
 
-%% @doc 将 binary 转换为 part kind atom
--spec binary_to_part_kind(binary()) -> atom().
-binary_to_part_kind(<<"text">>) -> text;
-binary_to_part_kind(<<"file">>) -> file;
-binary_to_part_kind(<<"data">>) -> data;
-binary_to_part_kind(_) -> text.
+%% @doc 毫秒时间戳 → `YYYY-MM-DDTHH:mm:ss.sssZ'
+-spec timestamp_to_iso8601(integer()) -> binary().
+timestamp_to_iso8601(Ms) when is_integer(Ms) ->
+    Secs = Ms div 1000,
+    Frac = Ms rem 1000,
+    {{Y, Mo, D}, {H, Mi, S}} =
+        calendar:system_time_to_universal_time(Secs, second),
+    iolist_to_binary(io_lib:format(
+        "~4..0B-~2..0B-~2..0BT~2..0B:~2..0B:~2..0B.~3..0BZ",
+        [Y, Mo, D, H, Mi, S, Frac])).
 
-%% @doc 将 part kind atom 转换为 binary
--spec part_kind_to_binary(atom()) -> binary().
-part_kind_to_binary(text) -> <<"text">>;
-part_kind_to_binary(file) -> <<"file">>;
-part_kind_to_binary(data) -> <<"data">>;
-part_kind_to_binary(_) -> <<"text">>.
+%% @doc ISO 8601 / RFC 3339 串 → 毫秒时间戳
+%%
+%% 规范要求发送方只用 `Z'，这里接收时也容忍带偏移的写法。
+-spec iso8601_to_timestamp(term()) -> {ok, integer()} | {error, invalid_timestamp}.
+iso8601_to_timestamp(Bin) when is_binary(Bin) ->
+    try calendar:rfc3339_to_system_time(binary_to_list(Bin), [{unit, millisecond}]) of
+        Ms -> {ok, Ms}
+    catch
+        _:_ -> {error, invalid_timestamp}
+    end;
+iso8601_to_timestamp(_) ->
+    {error, invalid_timestamp}.
+
+%% @doc 当前毫秒时间
+-spec now_ms() -> integer().
+now_ms() ->
+    erlang:system_time(millisecond).
 
 %%====================================================================
-%% Push 事件转换（安全版本，防止 atom 表耗尽攻击）
+%% 协议常量
 %%====================================================================
 
-%% Push 事件白名单 - 仅允许这些预定义的事件类型
-%% 对应 task_state 的所有可能值
--define(VALID_PUSH_EVENTS, #{
-    <<"submitted">> => submitted,
-    <<"working">> => working,
-    <<"input_required">> => input_required,
-    <<"input-required">> => input_required,
-    <<"auth_required">> => auth_required,
-    <<"auth-required">> => auth_required,
-    <<"completed">> => completed,
-    <<"failed">> => failed,
-    <<"canceled">> => canceled,
-    <<"rejected">> => rejected,
-    <<"all">> => all
-}).
+%% @doc 本实现支持的协议版本（Major.Minor）
+-spec protocol_version() -> binary().
+protocol_version() -> ?PROTOCOL_VERSION.
 
-%% @doc 安全地将 binary 转换为 push 事件 atom
-%%
-%% 使用预定义白名单进行验证，防止恶意输入导致 atom 表耗尽攻击。
-%% 未知事件返回 undefined，调用方应过滤掉无效事件。
-%%
-%% @param Bin 事件名称的 binary 表示
-%% @returns 对应的 atom 或 undefined（未知事件）
--spec binary_to_push_event(binary()) -> atom() | undefined.
-binary_to_push_event(Bin) when is_binary(Bin) ->
-    maps:get(Bin, ?VALID_PUSH_EVENTS, undefined);
-binary_to_push_event(_) ->
-    undefined.
-
-%% @doc 将 push 事件 atom 转换为 binary
--spec push_event_to_binary(atom()) -> binary().
-push_event_to_binary(submitted) -> <<"submitted">>;
-push_event_to_binary(working) -> <<"working">>;
-push_event_to_binary(input_required) -> <<"input-required">>;
-push_event_to_binary(auth_required) -> <<"auth-required">>;
-push_event_to_binary(completed) -> <<"completed">>;
-push_event_to_binary(failed) -> <<"failed">>;
-push_event_to_binary(canceled) -> <<"canceled">>;
-push_event_to_binary(rejected) -> <<"rejected">>;
-push_event_to_binary(all) -> <<"all">>;
-push_event_to_binary(_) -> <<"unknown">>.
-
-%% @doc 检查是否为有效的 push 事件
-%%
-%% 用于验证事件名称是否在白名单中。
-%%
-%% @param Event 事件名称（binary 或 atom）
-%% @returns true | false
--spec is_valid_push_event(binary() | atom()) -> boolean().
-is_valid_push_event(Event) when is_binary(Event) ->
-    maps:is_key(Event, ?VALID_PUSH_EVENTS);
-is_valid_push_event(Event) when is_atom(Event) ->
-    lists:member(Event, maps:values(?VALID_PUSH_EVENTS));
-is_valid_push_event(_) ->
-    false.
+%% @doc ErrorInfo 的 domain
+-spec a2a_domain() -> binary().
+a2a_domain() -> ?A2A_DOMAIN.

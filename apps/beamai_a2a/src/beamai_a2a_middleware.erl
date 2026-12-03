@@ -1,296 +1,114 @@
 %%%-------------------------------------------------------------------
-%%% @doc A2A 认证和限流中间件
+%%% @doc A2A 认证与限流中间件
 %%%
-%%% 提供 HTTP 请求的认证和限流检查功能。
-%%% 此模块从 beamai_a2a_server 中分离出来，专注于安全相关的中间件逻辑。
+%%% 在请求进入操作层之前做两件事：
+%%% 1. API Key 认证（{@link beamai_a2a_auth}，Bearer / X-API-Key）；
+%%% 2. 限流（{@link beamai_a2a_rate_limit}，按 Key 或客户端 IP）。
 %%%
-%%% == 主要功能 ==
-%%%
-%%% 1. 认证检查
-%%%    - 验证 API Key（Bearer Token 或 X-API-Key）
-%%%    - 支持禁用认证模式
-%%%
-%%% 2. 限流检查
-%%%    - 基于 API Key 或 IP 地址的限流
-%%%    - 支持禁用限流模式
-%%%
-%%% 3. 错误响应构建
-%%%    - 标准化的认证错误响应
-%%%    - 标准化的限流错误响应
-%%%
-%%% == 使用示例 ==
-%%%
-%%% ```erlang
-%%% %% 检查认证和限流
-%%% Headers = [{<<"authorization">>, <<"Bearer my-api-key">>}],
-%%% case beamai_a2a_middleware:check_auth_and_rate_limit(Headers) of
-%%%     {ok, AuthInfo, RateLimitInfo} ->
-%%%         %% 认证和限流都通过
-%%%         handle_request(...);
-%%%     {error, auth_disabled, RateLimitInfo} ->
-%%%         %% 认证已禁用，直接处理
-%%%         handle_request(...);
-%%%     {error, missing_api_key, _} ->
-%%%         %% 缺少 API Key
-%%%         return_auth_error(401);
-%%%     {error, rate_limited, RateLimitInfo} ->
-%%%         %% 限流
-%%%         return_rate_limit_error(429, RateLimitInfo)
-%%% end.
+%%% 成功返回调用者主体：
 %%% ```
+%%% {ok, #{owner => binary(), authenticated => boolean()}, RateLimitInfo}
+%%% '''
+%%% `owner' 用于任务隔离：已认证调用者是 API Key 的 SHA-256 前缀
+%%% （`key:<hex>'，不保存原始 Key），否则为 `anonymous'。
 %%%
+%%% 失败返回 `{error, beamai_a2a_errors:error(), RateLimitInfo}'
+%%% （类型 unauthenticated / permission_denied / rate_limited）。
+%%%
+%%% 认证与限流两个服务进程都没起时（未启动 beamai_a2a 应用），视为都关闭。
 %%% @end
 %%%-------------------------------------------------------------------
 -module(beamai_a2a_middleware).
 
-%% API 导出
 -export([
-    %% 认证和限流检查
-    check_auth_and_rate_limit/1,
-
-    %% 错误响应构建
-    make_auth_error_response/2,
-    make_rate_limit_error_response/2
+    check/1,
+    principal/1,
+    client_key/1
 ]).
 
+%% @doc 认证 + 限流
+-spec check([{binary(), binary()}]) ->
+    {ok, map(), map()} | {error, beamai_a2a_errors:error(), map()}.
+check(Headers) ->
+    case authenticate(Headers) of
+        {ok, Principal, RateKey} ->
+            case rate_limit(RateKey) of
+                {ok, Info} -> {ok, Principal, Info};
+                {error, Info} -> {error, rate_limit_error(Info), Info}
+            end;
+        {error, Err} ->
+            {error, Err, #{enabled => false}}
+    end.
+
+%% @doc 认证信息 → 主体
+-spec principal(map()) -> map().
+principal(#{key := Key}) when is_binary(Key) ->
+    Hash = binary:encode_hex(binary:part(crypto:hash(sha256, Key), 0, 12), lowercase),
+    #{owner => <<"key:", Hash/binary>>, authenticated => true};
+principal(_) ->
+    #{owner => <<"anonymous">>, authenticated => false}.
+
+%% @doc 认证关闭时的限流键（取 X-Forwarded-For / X-Real-IP 的首个地址）
+-spec client_key([{binary(), binary()}]) -> binary().
+client_key(Headers) ->
+    case header(Headers, <<"x-forwarded-for">>) of
+        undefined ->
+            case header(Headers, <<"x-real-ip">>) of
+                undefined -> <<"anonymous">>;
+                Ip -> <<"ip:", (string:trim(Ip))/binary>>
+            end;
+        Fwd ->
+            [First | _] = binary:split(Fwd, <<",">>),
+            <<"ip:", (string:trim(First))/binary>>
+    end.
+
 %%====================================================================
-%% 认证和限流检查
+%% 内部
 %%====================================================================
 
-%% @doc 检查认证和限流
-%%
-%% 执行顺序：
-%% 1. 检查认证是否启用
-%% 2. 如果启用，验证 API Key
-%% 3. 检查限流
-%%
-%% @param Headers HTTP 请求头列表 [{Name, Value}]
-%% @returns
-%% - {ok, AuthInfo, RateLimitInfo} - 认证和限流都通过
-%% - {error, auth_disabled, RateLimitInfo} - 认证已禁用
-%% - {error, AuthReason, #{}} - 认证失败
-%% - {error, rate_limited, RateLimitInfo} - 限流
--spec check_auth_and_rate_limit([{binary(), binary()}]) ->
-    {ok, map(), map()} | {error, atom(), map()}.
-check_auth_and_rate_limit(Headers) ->
-    %% 步骤 1：检查认证
-    case beamai_a2a_auth:is_enabled() of
+authenticate(Headers) ->
+    case running(beamai_a2a_auth) andalso beamai_a2a_auth:is_enabled() of
         false ->
-            %% 认证已禁用，只检查限流
-            check_rate_limit_only(Headers);
+            {ok, principal(#{}), client_key(Headers)};
         true ->
             case beamai_a2a_auth:authenticate(Headers) of
-                {ok, AuthInfo} ->
-                    %% 认证成功，检查限流
-                    RateLimitKey = get_rate_limit_key(AuthInfo),
-                    check_rate_limit(RateLimitKey, AuthInfo);
-                {error, Reason} ->
-                    {error, Reason, #{}}
+                {ok, #{key := Key} = Info} ->
+                    {ok, principal(Info), Key};
+                {ok, Info} ->
+                    {ok, principal(Info), client_key(Headers)};
+                {error, missing_api_key} ->
+                    {error, beamai_a2a_errors:new(unauthenticated, <<"Authentication required">>,
+                        #{hint => <<"Provide an API key via Authorization: Bearer <key> or X-API-Key">>})};
+                {error, insufficient_permissions} ->
+                    {error, beamai_a2a_errors:new(permission_denied, <<"Insufficient permissions">>)};
+                {error, key_expired} ->
+                    {error, beamai_a2a_errors:new(unauthenticated, <<"API key expired">>)};
+                {error, _} ->
+                    {error, beamai_a2a_errors:new(unauthenticated, <<"Invalid API key">>)}
             end
     end.
 
-%% @private 仅检查限流（认证已禁用时使用）
-%%
-%% 当认证禁用时，使用 IP 地址或默认 Key 进行限流。
-%%
-%% @param Headers HTTP 请求头列表
-%% @returns {error, auth_disabled, RateLimitInfo} | {error, rate_limited, RateLimitInfo}
--spec check_rate_limit_only([{binary(), binary()}]) ->
-    {error, atom(), map()}.
-check_rate_limit_only(Headers) ->
-    %% 使用 IP 或默认 Key 进行限流
-    RateLimitKey = get_rate_limit_key_from_headers(Headers),
-    case beamai_a2a_rate_limit:is_enabled() of
+rate_limit(Key) ->
+    case running(beamai_a2a_rate_limit) andalso beamai_a2a_rate_limit:is_enabled() of
         false ->
-            {error, auth_disabled, #{enabled => false}};
+            {ok, #{enabled => false}};
         true ->
-            case beamai_a2a_rate_limit:check_and_consume(RateLimitKey) of
-                {ok, RateLimitInfo} ->
-                    {error, auth_disabled, RateLimitInfo};
-                {error, rate_limited, RateLimitInfo} ->
-                    {error, rate_limited, RateLimitInfo}
+            case beamai_a2a_rate_limit:check_and_consume(Key) of
+                {ok, Info} -> {ok, Info};
+                {error, rate_limited, Info} -> {error, Info}
             end
     end.
 
-%% @private 检查限流
-check_rate_limit(RateLimitKey, AuthInfo) ->
-    case beamai_a2a_rate_limit:is_enabled() of
-        false ->
-            {ok, AuthInfo, #{enabled => false}};
-        true ->
-            case beamai_a2a_rate_limit:check_and_consume(RateLimitKey) of
-                {ok, RateLimitInfo} ->
-                    {ok, AuthInfo, RateLimitInfo};
-                {error, rate_limited, RateLimitInfo} ->
-                    {error, rate_limited, RateLimitInfo}
-            end
+rate_limit_error(Info) ->
+    beamai_a2a_errors:new(rate_limited, <<"Rate limit exceeded">>,
+                          #{retryAfter => maps:get(retry_after, Info, 0),
+                            limit => maps:get(limit, Info, 0)}).
+
+running(Name) ->
+    whereis(Name) =/= undefined.
+
+header(Headers, Name) ->
+    case [V || {K, V} <- Headers, string:lowercase(K) =:= Name] of
+        [V | _] -> V;
+        [] -> undefined
     end.
-
-%%====================================================================
-%% 限流 Key 获取
-%%====================================================================
-
-%% @private 从认证信息获取限流 Key
-%%
-%% 优先使用 API Key，其次是匿名标识，最后是默认值。
-%%
-%% @param AuthInfo 认证信息 map
-%% @returns 限流 Key 二进制字符串
--spec get_rate_limit_key(map()) -> binary().
-get_rate_limit_key(#{key := ApiKey}) ->
-    ApiKey;
-get_rate_limit_key(#{anonymous := true}) ->
-    <<"anonymous">>;
-get_rate_limit_key(_) ->
-    <<"default">>.
-
-%% @private 从请求头获取限流 Key
-%%
-%% 用于认证禁用时的限流。尝试获取客户端 IP 地址。
-%%
-%% @param Headers HTTP 请求头列表
-%% @returns 限流 Key 二进制字符串
--spec get_rate_limit_key_from_headers([{binary(), binary()}]) -> binary().
-get_rate_limit_key_from_headers(Headers) ->
-    %% 尝试获取 X-Forwarded-For 或 X-Real-IP
-    case get_header(Headers, <<"x-forwarded-for">>) of
-        undefined ->
-            case get_header(Headers, <<"x-real-ip">>) of
-                undefined -> <<"anonymous">>;
-                IP -> <<"ip:", IP/binary>>
-            end;
-        ForwardedFor ->
-            %% 取第一个 IP（最左边是原始客户端）
-            [FirstIP | _] = binary:split(ForwardedFor, <<",">>),
-            <<"ip:", (string:trim(FirstIP))/binary>>
-    end.
-
-%%====================================================================
-%% HTTP 头部工具
-%%====================================================================
-
-%% @private 从请求头列表获取指定头部值
-%%
-%% 支持大小写不敏感的匹配。
-%%
-%% @param Headers HTTP 请求头列表 [{Name, Value}]
-%% @param Name 要获取的头部名称（小写）
-%% @returns 头部值或 undefined
--spec get_header([{binary(), binary()}], binary()) -> binary() | undefined.
-get_header([], _Name) ->
-    undefined;
-get_header([{Name, Value} | _Rest], Name) ->
-    Value;
-get_header([{HeaderName, Value} | Rest], Name) ->
-    %% 大小写不敏感匹配
-    case string:lowercase(HeaderName) of
-        LowerName when LowerName =:= Name -> Value;
-        _ -> get_header(Rest, Name)
-    end.
-
-%%====================================================================
-%% 错误响应构建
-%%====================================================================
-
-%% @doc 创建认证错误响应
-%%
-%% 根据错误原因创建标准的 JSON-RPC 错误响应。
-%%
-%% @param Id JSON-RPC 请求 ID
-%% @param Reason 错误原因 atom
-%% @returns JSON-RPC 错误响应 map
--spec make_auth_error_response(term(), atom()) -> map().
-make_auth_error_response(Id, missing_api_key) ->
-    #{
-        <<"jsonrpc">> => <<"2.0">>,
-        <<"id">> => Id,
-        <<"error">> => #{
-            <<"code">> => -32010,
-            <<"message">> => <<"Authentication required">>,
-            <<"data">> => #{
-                <<"reason">> => <<"missing_api_key">>,
-                <<"hint">> => <<"Provide API key via Authorization header (Bearer <key>) or X-API-Key header">>
-            }
-        }
-    };
-make_auth_error_response(Id, invalid_api_key) ->
-    #{
-        <<"jsonrpc">> => <<"2.0">>,
-        <<"id">> => Id,
-        <<"error">> => #{
-            <<"code">> => -32011,
-            <<"message">> => <<"Invalid API key">>,
-            <<"data">> => #{
-                <<"reason">> => <<"invalid_api_key">>
-            }
-        }
-    };
-make_auth_error_response(Id, key_expired) ->
-    #{
-        <<"jsonrpc">> => <<"2.0">>,
-        <<"id">> => Id,
-        <<"error">> => #{
-            <<"code">> => -32012,
-            <<"message">> => <<"API key expired">>,
-            <<"data">> => #{
-                <<"reason">> => <<"key_expired">>
-            }
-        }
-    };
-make_auth_error_response(Id, insufficient_permissions) ->
-    #{
-        <<"jsonrpc">> => <<"2.0">>,
-        <<"id">> => Id,
-        <<"error">> => #{
-            <<"code">> => -32013,
-            <<"message">> => <<"Insufficient permissions">>,
-            <<"data">> => #{
-                <<"reason">> => <<"insufficient_permissions">>
-            }
-        }
-    };
-make_auth_error_response(Id, Reason) ->
-    #{
-        <<"jsonrpc">> => <<"2.0">>,
-        <<"id">> => Id,
-        <<"error">> => #{
-            <<"code">> => -32010,
-            <<"message">> => <<"Authentication failed">>,
-            <<"data">> => #{
-                <<"reason">> => format_error(Reason)
-            }
-        }
-    }.
-
-%% @doc 创建限流错误响应
-%%
-%% @param Id JSON-RPC 请求 ID
-%% @param RateLimitInfo 限流信息 map（包含 retry_after, reset_at, limit）
-%% @returns JSON-RPC 错误响应 map
--spec make_rate_limit_error_response(term(), map()) -> map().
-make_rate_limit_error_response(Id, RateLimitInfo) ->
-    RetryAfter = maps:get(retry_after, RateLimitInfo, 60000),
-    ResetAt = maps:get(reset_at, RateLimitInfo, 0),
-    Limit = maps:get(limit, RateLimitInfo, 0),
-    #{
-        <<"jsonrpc">> => <<"2.0">>,
-        <<"id">> => Id,
-        <<"error">> => #{
-            <<"code">> => -32020,
-            <<"message">> => <<"Rate limit exceeded">>,
-            <<"data">> => #{
-                <<"reason">> => <<"rate_limited">>,
-                <<"retryAfter">> => RetryAfter,
-                <<"resetAt">> => ResetAt,
-                <<"limit">> => Limit
-            }
-        }
-    }.
-
-%%====================================================================
-%% 内部函数（使用公共模块）
-%%====================================================================
-
-%% @private 格式化错误（委托给公共模块）
-format_error(Reason) ->
-    beamai_a2a_utils:format_error(Reason).

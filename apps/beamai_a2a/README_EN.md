@@ -1,276 +1,101 @@
-# Agent A2A
+# beamai_a2a — A2A 1.0
 
 English | [中文](README.md)
 
-Agent-to-Agent (A2A) protocol implementation, supporting standardized communication between Agents.
+An Erlang implementation of the [Agent2Agent (A2A) protocol](https://a2a-protocol.org/latest/specification/)
+**1.0**: server and client, with the JSON-RPC 2.0 and HTTP+JSON (REST) bindings.
 
 ## Features
 
-- A2A protocol server and client implementation
-- JSON-RPC 2.0 communication
-- Task lifecycle management
-- Agent Card discovery
-- Push notification support
-- Authentication (API Key)
-- Rate Limiting
-- SSE streaming responses
+- 1.0 data model: Task / Message / Part (text, raw, url, data) / Artifact,
+  `TASK_STATE_*` and `ROLE_*` enums, ISO 8601 timestamps
+- All 11 operations: `SendMessage`, `SendStreamingMessage`, `GetTask`, `ListTasks`,
+  `CancelTask`, `SubscribeToTask`, push-config create/get/list/delete, `GetExtendedAgentCard`
+- Blocking and non-blocking (`returnImmediately`) sends, SSE streaming and re-subscription
+- Task state machine with interrupted states (`INPUT_REQUIRED` / `AUTH_REQUIRED`) and multi-turn continuation
+- Push notifications: multiple configs per task, StreamResponse payloads, auth header + token,
+  retries, SSRF guard
+- Agent card: `/.well-known/agent-card.json`, `supportedInterfaces`, extended card, ETag / 304,
+  JWS signatures (JCS canonicalization; ES256 / RS256 / EdDSA)
+- `A2A-Version` negotiation, `A2A-Extensions` and required extensions, multi-tenant `tenant`
+- Caller isolation: tasks are scoped to the authenticated principal + tenant
+- Error codes -32001…-32009 with `google.rpc.ErrorInfo`; REST errors use `google.rpc.Status`
+- API key auth and rate limiting (`beamai_a2a_auth` / `beamai_a2a_rate_limit`)
 
-## Module Overview
+Not included: gRPC binding, 0.3 wire compatibility, task persistence.
 
-### Core Modules
-
-- **beamai_a2a_server** - A2A server core
-- **beamai_a2a_client** - A2A client
-- **beamai_a2a_task** - Task management
-- **beamai_a2a_types** - Type definitions
-
-### Middleware Modules
-
-- **beamai_a2a_handler** - JSON-RPC method handler
-- **beamai_a2a_middleware** - Authentication and rate limiting middleware
-- **beamai_a2a_convert** - JSON conversion utilities
-
-### Feature Modules
-
-- **beamai_a2a_card** - Agent Card generation
-- **beamai_a2a_card_cache** - Agent Card cache
-- **beamai_a2a_push** - Push notifications
-- **beamai_a2a_auth** - API Key authentication
-- **beamai_a2a_rate_limit** - Rate limiting
-
-### Protocol Modules
-
-- **beamai_a2a_jsonrpc** - JSON-RPC encoding/decoding
-- **beamai_a2a_http_handler** - HTTP handler
-- **beamai_a2a_cowboy_handler** - Cowboy adapter
-
-## API Documentation
-
-### beamai_a2a_server
+## Server
 
 ```erlang
-%% Start server
-beamai_a2a_server:start_link(Opts) -> {ok, Pid} | {error, Reason}.
-beamai_a2a_server:start(Opts) -> {ok, Pid} | {error, Reason}.
-
-%% Stop server
-beamai_a2a_server:stop(Server) -> ok.
-
-%% Handle request
-beamai_a2a_server:handle_request(Server, Request) -> {ok, Response} | {error, Reason}.
-beamai_a2a_server:handle_json(Server, JsonBin) -> {ok, ResponseJson} | {error, Reason}.
-
-%% Handle request with authentication
-beamai_a2a_server:handle_json_with_auth(Server, JsonBin, Headers) ->
-    {ok, ResponseJson, RateLimitInfo} |
-    {error, auth_error, ErrorJson} |
-    {error, rate_limited, ErrorJson}.
-
-%% Get Agent Card
-beamai_a2a_server:get_agent_card(Server) -> {ok, Card} | {error, Reason}.
-
-%% Task control
-beamai_a2a_server:request_input(Server, TaskId, Message) -> ok | {error, Reason}.
-beamai_a2a_server:complete_task(Server, TaskId, Result) -> ok | {error, Reason}.
-beamai_a2a_server:fail_task(Server, TaskId, Error) -> ok | {error, Reason}.
-```
-
-### beamai_a2a_client
-
-```erlang
-%% Agent discovery
-beamai_a2a_client:discover(BaseUrl) -> {ok, Card} | {error, Reason}.
-beamai_a2a_client:discover(BaseUrl, Options) -> {ok, Card} | {error, Reason}.
-
-%% Send message
-beamai_a2a_client:send_message(Endpoint, Message) -> {ok, Task} | {error, Reason}.
-beamai_a2a_client:send_message(Endpoint, Message, TaskId) -> {ok, Task} | {error, Reason}.
-beamai_a2a_client:send_message(Endpoint, Message, TaskId, Options) -> {ok, Task} | {error, Reason}.
-
-%% Task management
-beamai_a2a_client:get_task(Endpoint, TaskId) -> {ok, Task} | {error, Reason}.
-beamai_a2a_client:cancel_task(Endpoint, TaskId) -> {ok, Task} | {error, Reason}.
-
-%% Streaming request
-beamai_a2a_client:send_message_stream(Endpoint, Message, Callback) -> {ok, Result} | {error, Reason}.
-
-%% Convenience functions
-beamai_a2a_client:create_text_message(Text) -> Message.
-beamai_a2a_client:create_text_message(Role, Text) -> Message.
-```
-
-### beamai_a2a_task
-
-```erlang
-%% Start task
-beamai_a2a_task:start_link(Config) -> {ok, Pid} | {error, Reason}.
-
-%% Get task information
-beamai_a2a_task:get_task(Pid) -> {ok, Task} | {error, Reason}.
-beamai_a2a_task:get_id(Pid) -> TaskId.
-beamai_a2a_task:get_status(Pid) -> Status.
-beamai_a2a_task:get_history(Pid) -> History.
-
-%% Update task status
-beamai_a2a_task:update_status(Pid, Status) -> ok | {error, Reason}.
-beamai_a2a_task:add_message(Pid, Message) -> ok.
-beamai_a2a_task:add_artifact(Pid, Artifact) -> ok.
-```
-
-## Usage Examples
-
-### Starting an A2A Server
-
-```erlang
-%% Configuration
-AgentConfig = #{
-    name => <<"my-agent">>,
-    description => <<"A helpful AI assistant">>,
-    url => <<"https://agent.example.com">>,
-
-    %% LLM configuration
-    llm => #{
-        provider => anthropic,
-        model => <<"glm-4">>,
-        api_key => os:getenv("ZHIPU_API_KEY"),
-        base_url => <<"https://open.bigmodel.cn/api/anthropic/v1">>
-    }
-},
-
-%% Start server
-{ok, Server} = beamai_a2a_server:start_link(#{
-    agent_config => AgentConfig
+{ok, _} = beamai_a2a_server:start_link(#{
+    name => echo_agent,
+    card => #{
+        name => <<"Echo">>,
+        description => <<"Echoes your message">>,
+        interfaces => [
+            #{url => <<"https://agent.example.com/a2a">>, binding => jsonrpc},
+            #{url => <<"https://agent.example.com/a2a/rest">>, binding => http_json}
+        ]
+    },
+    executor => fun(#{message := Msg}) ->
+        {ok, <<"echo: ", (beamai_a2a_convert:message_text(Msg))/binary>>}
+    end
 }),
-
-%% Get Agent Card
-{ok, Card} = beamai_a2a_server:get_agent_card(Server).
+Routes = beamai_a2a_cowboy_handler:routes(echo_agent, #{}),
+%% GET /.well-known/agent-card.json, POST /a2a (JSON-RPC), /a2a/rest/... (HTTP+JSON)
+Dispatch = cowboy_router:compile([{'_', Routes}]),
+{ok, _} = cowboy:start_clear(a2a, [{port, 8080}], #{env => #{dispatch => Dispatch}}).
 ```
 
-### Using the A2A Client
+Without Cowboy, use the framework-neutral `beamai_a2a_http_handler:handle/2`, or call the
+operation layer in-process with `beamai_a2a_handler:call/3`.
+
+Server options: `card`, `extended_card`, `executor`, `agent_config`, `streaming`,
+`push_notifications`, `supported_versions` (default `[<<"1.0">>]`), `default_version`
+(default `undefined` = a missing header means 0.3 per spec, which is rejected),
+`blocking_timeout` (60 s), `task_retention` (`infinity`), `max_push_configs` (10),
+`allow_private_webhooks` (`false`).
+
+### Executors
+
+`executor` is `fun(Ctx) -> Result` or `{Module, Arg}` (`Module:execute(Ctx, Arg)`).
+`Ctx` carries `task` (the task pid, usable with `beamai_a2a_task:working/2`,
+`add_artifact/2`, `append_artifact/4`, `complete/2`, …), `task_id`, `context_id`, `message`,
+`history`, `extensions`, `tenant`, `owner`, `metadata`, `accepted_output_modes`.
+
+| Result | Effect |
+|---|---|
+| `{ok, Content}` | Content becomes an artifact; task `COMPLETED` |
+| `{input_required, Q}` / `{auth_required, X}` | interrupted state with a status message |
+| `{rejected, R}` / `{error, R}` | `REJECTED` / `FAILED` |
+| `ok` | the executor manages the state itself |
+
+Executors run in their own process: a crash fails the task; `CancelTask` kills it.
+
+### Card signing
 
 ```erlang
-%% Discover remote Agent
-{ok, Card} = beamai_a2a_client:discover("https://agent.example.com"),
-
-%% View Agent capabilities
-Name = maps:get(name, Card),
-Skills = maps:get(skills, Card, []),
-
-%% Send message
-Message = beamai_a2a_client:create_text_message(<<"Hello, how can you help me?">>),
-{ok, Task} = beamai_a2a_client:send_message(
-    "https://agent.example.com/a2a",
-    Message
-),
-
-%% Check task status
-TaskId = maps:get(id, Task),
-{ok, UpdatedTask} = beamai_a2a_client:get_task(
-    "https://agent.example.com/a2a",
-    TaskId
-),
-Status = maps:get(status, UpdatedTask).
+card => #{..., sign => #{key => PrivateKeyPem, kid => <<"2026-12">>}}
+ok = beamai_a2a_card_sign:verify(Card, #{<<"2026-12">> => PublicKeyPem}).
 ```
 
-### Streaming Response
+## Client
 
 ```erlang
-%% Streaming callback
-Callback = fun
-    (#{type := <<"task_status_update">>, task := Task}) ->
-        io:format("Status update: ~p~n", [maps:get(status, Task)]);
-    (#{type := <<"task_artifact_update">>, artifact := Artifact}) ->
-        io:format("Artifact: ~p~n", [Artifact]);
-    (Event) ->
-        io:format("Event: ~p~n", [Event])
-end,
-
-%% Send streaming message
-Message = beamai_a2a_client:create_text_message(<<"Tell me a story">>),
-{ok, Result} = beamai_a2a_client:send_message_stream(
-    "https://agent.example.com/a2a/stream",
-    Message,
-    Callback
-).
+{ok, C} = beamai_a2a_client:connect(<<"https://agent.example.com">>, #{api_key => <<"sk-...">>}),
+{ok, #{<<"task">> := T}} = beamai_a2a_client:send_message(C, beamai_a2a_client:text_message(<<"hi">>)),
+{ok, #{<<"task">> := Final}} =
+    beamai_a2a_client:send_streaming_message(C, Msg, fun(Ev) -> io:format("~p~n", [Ev]) end),
+beamai_a2a_client:get_task(C, Id, #{history_length => 10}),
+beamai_a2a_client:list_tasks(C, #{context_id => Ctx, page_size => 20}),
+beamai_a2a_client:cancel_task(C, Id),
+beamai_a2a_client:subscribe_to_task(C, Id, Callback),
+beamai_a2a_client:create_push_config(C, Id, #{<<"url">> => Hook}),
+beamai_a2a_client:get_extended_agent_card(C).
 ```
 
-### Server with Authentication
+Explicit endpoint: `beamai_a2a_client:new(<<"https://host/a2a/rest">>, #{binding => http_json})`.
+Errors are `{error, {a2a_error, Type, Message, Metadata}}` or `{error, {transport, Reason}}`.
 
-```erlang
-%% Configure authentication
-AuthConfig = #{
-    api_keys => [
-        #{key => <<"sk-xxx">>, name => <<"Client 1">>},
-        #{key => <<"sk-yyy">>, name => <<"Client 2">>}
-    ]
-},
-
-%% Configure rate limiting
-RateLimitConfig = #{
-    requests_per_minute => 60,
-    requests_per_hour => 1000
-},
-
-%% Start server with authentication
-{ok, Server} = beamai_a2a_server:start_link(#{
-    agent_config => AgentConfig,
-    auth_config => AuthConfig,
-    rate_limit_config => RateLimitConfig
-}),
-
-%% Handle request with authentication
-Headers = [{<<"authorization">>, <<"Bearer sk-xxx">>}],
-case beamai_a2a_server:handle_json_with_auth(Server, RequestJson, Headers) of
-    {ok, ResponseJson, _RateLimitInfo} ->
-        %% Success
-        send_response(200, ResponseJson);
-    {error, auth_error, ErrorJson} ->
-        %% Authentication failed
-        send_response(401, ErrorJson);
-    {error, rate_limited, ErrorJson} ->
-        %% Rate limited
-        send_response(429, ErrorJson)
-end.
-```
-
-### Cowboy Integration
-
-```erlang
-%% Route configuration
-Routes = [
-    {"/a2a", beamai_a2a_cowboy_handler, #{server => Server}},
-    {"/a2a/stream", beamai_a2a_cowboy_handler, #{server => Server, streaming => true}},
-    {"/.well-known/agent.json", beamai_a2a_http_handler, #{server => Server}}
-],
-
-%% Start Cowboy
-{ok, _} = cowboy:start_clear(http_listener,
-    [{port, 8080}],
-    #{env => #{dispatch => cowboy_router:compile([{'_', Routes}])}}
-).
-```
-
-## Task State Machine
-
-```
-submitted -> working -> completed
-                |
-                +----> input_required -> working -> completed
-                |
-                +----> failed
-
-                +----> canceled
-```
-
-## Dependencies
-
-- beamai_core
-- beamai_llm
-- jsx
-- cowboy (optional, for HTTP service)
-
-HTTP requests go through the `beamai_http` abstraction rather than a specific client; the backend is supplied by beamai_core (Gun by default).
-
-## License
-
-Apache-2.0
+See [designs/a2a_v1.md](../../designs/a2a_v1.md) for the design and the migration table in the
+Chinese README for changes from the previous (pre-0.3) implementation.

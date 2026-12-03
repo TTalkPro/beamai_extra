@@ -1,192 +1,119 @@
 %%%-------------------------------------------------------------------
-%%% @doc A2A Cowboy Handler 适配器
+%%% @doc A2A 1.0 Cowboy 适配器（可选）
 %%%
-%%% 将 beamai_a2a_http_handler 适配到 Cowboy HTTP 服务器。
-%%% 这是一个可选模块，用户可以选择使用或自行实现适配器。
-%%%
-%%% == 支持的端点 ==
-%%%
-%%% - POST /a2a : JSON-RPC 请求端点
-%%% - GET /.well-known/agent.json : Agent Card 端点
-%%% - OPTIONS /* : CORS 预检请求
-%%%
-%%% == 使用示例 ==
+%%% 把 Cowboy 请求交给 {@link beamai_a2a_http_handler}。server 进程常驻，
+%%% 路由状态里只带它的 pid 或注册名——每个请求都打到同一个 server，任务
+%%% 跨请求可见。
 %%%
 %%% ```erlang
-%%% %% 配置 Agent
-%%% AgentConfig = #{
-%%%     name => <<"my-agent">>,
-%%%     description => <<"A helpful agent">>,
-%%%     %% ... 其他 Agent 配置
-%%% },
+%%% {ok, _} = beamai_a2a_server:start_link(#{name => my_agent, card => Card,
+%%%                                          executor => Executor}),
+%%% Routes = beamai_a2a_cowboy_handler:routes(my_agent, #{}),
+%%% %% => /.well-known/agent-card.json、/a2a（JSON-RPC）、/a2a/rest/...（HTTP+JSON）
+%%% Dispatch = cowboy_router:compile([{'_', Routes}]),
+%%% {ok, _} = cowboy:start_clear(a2a, [{port, 8080}], #{env => #{dispatch => Dispatch}}).
+%%% '''
 %%%
-%%% A2AConfig = #{
-%%%     agent_config => AgentConfig
-%%% },
-%%%
-%%% %% 配置 Cowboy 路由
-%%% Dispatch = cowboy_router:compile([
-%%%     {'_', [
-%%%         %% JSON-RPC 端点
-%%%         {"/a2a", beamai_a2a_cowboy_handler, A2AConfig},
-%%%         %% Agent Card 端点
-%%%         {"/.well-known/agent.json", beamai_a2a_cowboy_handler,
-%%%             A2AConfig#{mode => agent_card}}
-%%%     ]}
-%%% ]),
-%%%
-%%% %% 启动 Cowboy
-%%% {ok, _} = cowboy:start_clear(a2a_listener, [{port, 8080}],
-%%%                               #{env => #{dispatch => Dispatch}}).
-%%% ```
-%%%
-%%% == 认证和限流 ==
-%%%
-%%% 认证和限流通过 beamai_a2a_auth 和 beamai_a2a_rate_limit 模块配置。
-%%% 在应用启动时配置这些模块：
-%%%
+%%% 名片里的接口 URL 要和这里的挂载路径一致，例如：
 %%% ```erlang
-%%% %% 配置 API Key 认证
-%%% beamai_a2a_auth:configure(#{
-%%%     enabled => true,
-%%%     keys => [
-%%%         #{key => <<"sk-test-key">>, name => <<"Test Key">>}
-%%%     ]
-%%% }).
-%%%
-%%% %% 配置限流
-%%% beamai_a2a_rate_limit:configure(#{
-%%%     enabled => true,
-%%%     default_limit => 100,
-%%%     window_ms => 60000
-%%% }).
-%%% ```
-%%%
+%%% interfaces => [#{url => <<"https://host/a2a">>, binding => jsonrpc},
+%%%                #{url => <<"https://host/a2a/rest">>, binding => http_json}]
+%%% '''
 %%% @end
 %%%-------------------------------------------------------------------
 -module(beamai_a2a_cowboy_handler).
 
--include_lib("beamai_core/include/beamai_common.hrl").
+-export([init/2, routes/2]).
 
-%%====================================================================
-%% Cowboy Handler 回调
-%%====================================================================
+-define(MAX_BODY, 10 * 1024 * 1024).
 
--export([init/2]).
-
-%%====================================================================
-%% Cowboy Handler 实现
-%%====================================================================
-
-%% @doc 初始化请求处理
+%% @doc 生成路由
 %%
-%% 根据请求方法和配置的 mode 分发到不同的处理逻辑。
-init(Req, Config) ->
-    Method = cowboy_req:method(Req),
-    Mode = maps:get(mode, Config, jsonrpc),
-    handle_by_mode(Method, Mode, Req, Config).
+%% Opts：
+%% - `jsonrpc_path'（缺省 "/a2a"，undefined 关闭）
+%% - `rest_path'（缺省 "/a2a/rest"，undefined 关闭）
+%% - `card_path'（缺省 "/.well-known/agent-card.json"）
+%% - `cors'、`keepalive'、`max_body'：透传给处理器
+-spec routes(beamai_a2a_server:server(), map()) -> list().
+routes(Server, Opts) ->
+    Base = maps:with([cors, keepalive, max_body], Opts),
+    St = Base#{server => Server},
+    Card = [{maps:get(card_path, Opts, "/.well-known/agent-card.json"), ?MODULE,
+             St#{binding => agent_card}}],
+    Rpc = case maps:get(jsonrpc_path, Opts, "/a2a") of
+        undefined -> [];
+        P -> [{P, ?MODULE, St#{binding => jsonrpc}}]
+    end,
+    Rest = case maps:get(rest_path, Opts, "/a2a/rest") of
+        undefined -> [];
+        R -> [{R ++ "/[...]", ?MODULE, St#{binding => rest}}]
+    end,
+    Card ++ Rpc ++ Rest.
 
-%% @private 根据模式处理请求
-handle_by_mode(<<"POST">>, jsonrpc, Req, Config) ->
-    handle_jsonrpc(Req, Config);
-handle_by_mode(<<"GET">>, agent_card, Req, Config) ->
-    handle_agent_card(Req, Config);
-handle_by_mode(<<"OPTIONS">>, _, Req, Config) ->
-    handle_options(Req, Config);
-handle_by_mode(Method, Mode, Req, _Config) ->
-    %% 方法不允许
-    AllowedMethods = allowed_methods(Mode),
-    Req2 = cowboy_req:reply(405, #{
-        <<"content-type">> => <<"application/json">>,
-        <<"allow">> => AllowedMethods,
-        <<"access-control-allow-origin">> => <<"*">>
-    }, beamai_utils:encode_json(#{
-        <<"error">> => <<"Method not allowed">>,
-        <<"method">> => Method,
-        <<"allowed">> => AllowedMethods
-    }), Req),
-    {ok, Req2, undefined}.
-
-%%====================================================================
-%% JSON-RPC 端点处理
-%%====================================================================
-
-%% @private 处理 JSON-RPC POST 请求
-handle_jsonrpc(Req, Config) ->
-    %% 读取请求体
-    {ok, Body, Req2} = cowboy_req:read_body(Req),
-
-    %% 获取请求头
-    Headers = maps:to_list(cowboy_req:headers(Req2)),
-
-    %% 初始化 handler
-    HandlerState = beamai_a2a_http_handler:init(Config),
-
-    %% 处理请求
-    case beamai_a2a_http_handler:handle_post(Body, Headers, HandlerState) of
-        {ok, ResponseJson, RespHeaders, NewState} ->
-            %% 成功响应
-            Req3 = cowboy_req:reply(200, RespHeaders, ResponseJson, Req2),
-            beamai_a2a_http_handler:close(NewState),
-            {ok, Req3, undefined};
-
-        {error, auth_error, ResponseJson, RespHeaders, NewState} ->
-            %% 认证错误 - 401
-            Req3 = cowboy_req:reply(401, RespHeaders, ResponseJson, Req2),
-            beamai_a2a_http_handler:close(NewState),
-            {ok, Req3, undefined};
-
-        {error, rate_limited, ResponseJson, RespHeaders, NewState} ->
-            %% 限流 - 429
-            Req3 = cowboy_req:reply(429, RespHeaders, ResponseJson, Req2),
-            beamai_a2a_http_handler:close(NewState),
-            {ok, Req3, undefined};
-
-        {error, parse_error, ResponseJson, RespHeaders, NewState} ->
-            %% 解析错误 - 400
-            Req3 = cowboy_req:reply(400, RespHeaders, ResponseJson, Req2),
-            beamai_a2a_http_handler:close(NewState),
-            {ok, Req3, undefined}
+%% @doc Cowboy 回调
+init(Req0, State) ->
+    case cowboy_req:method(Req0) of
+        <<"OPTIONS">> ->
+            Req = cowboy_req:reply(204, #{
+                <<"access-control-allow-origin">> => <<"*">>,
+                <<"access-control-allow-methods">> => <<"GET, POST, DELETE, OPTIONS">>,
+                <<"access-control-allow-headers">> =>
+                    <<"content-type, authorization, x-api-key, a2a-version, a2a-extensions, if-none-match">>,
+                <<"access-control-max-age">> => <<"86400">>
+            }, <<>>, Req0),
+            {ok, Req, State};
+        Method ->
+            case read_body(Req0, maps:get(max_body, State, ?MAX_BODY)) of
+                {ok, Body, Req1} ->
+                    Request = #{
+                        method => Method,
+                        path => rest_path(Req1),
+                        query => cowboy_req:parse_qs(Req1),
+                        headers => maps:to_list(cowboy_req:headers(Req1)),
+                        body => Body
+                    },
+                    respond(beamai_a2a_http_handler:handle(Request, State), Req1, State);
+                {error, too_large, Req1} ->
+                    Req = cowboy_req:reply(413, #{}, <<>>, Req1),
+                    {ok, Req, State}
+            end
     end.
 
 %%====================================================================
-%% Agent Card 端点处理
+%% 内部
 %%====================================================================
 
-%% @private 处理 Agent Card GET 请求
-handle_agent_card(Req, Config) ->
-    %% 初始化 handler（只为获取 Agent Card）
-    HandlerState = beamai_a2a_http_handler:init(Config),
+respond({reply, Status, Headers, Body}, Req0, State) ->
+    {ok, cowboy_req:reply(Status, Headers, Body, Req0), State};
+respond({stream, Status, Headers, Stream}, Req0, State) ->
+    Req = cowboy_req:stream_reply(Status, Headers, Req0),
+    stream_loop(Stream, Req),
+    {ok, Req, State}.
 
-    %% 获取 Agent Card
-    {ok, CardJson, RespHeaders} = beamai_a2a_http_handler:handle_agent_card(HandlerState),
+stream_loop(Stream, Req) ->
+    case beamai_a2a_http_handler:next_chunk(Stream) of
+        {data, Data, Stream1} ->
+            ok = cowboy_req:stream_body(Data, nofin, Req),
+            stream_loop(Stream1, Req);
+        done ->
+            cowboy_req:stream_body(<<>>, fin, Req)
+    end.
 
-    %% 响应
-    Req2 = cowboy_req:reply(200, RespHeaders, CardJson, Req),
-    beamai_a2a_http_handler:close(HandlerState),
-    {ok, Req2, undefined}.
+rest_path(Req) ->
+    case cowboy_req:path_info(Req) of
+        undefined -> <<"/">>;
+        Segs -> iolist_to_binary([[<<"/">>, uri_string:quote(S)] || S <- Segs])
+    end.
 
-%%====================================================================
-%% CORS 和 OPTIONS 处理
-%%====================================================================
+read_body(Req, Max) ->
+    read_body(Req, Max, <<>>).
 
-%% @private 处理 OPTIONS 请求（CORS 预检）
-handle_options(Req, Config) ->
-    Mode = maps:get(mode, Config, jsonrpc),
-    Req2 = cowboy_req:reply(204, #{
-        <<"access-control-allow-origin">> => <<"*">>,
-        <<"access-control-allow-methods">> => allowed_methods(Mode),
-        <<"access-control-allow-headers">> => <<"content-type, authorization, x-api-key">>,
-        <<"access-control-max-age">> => <<"86400">>
-    }, <<>>, Req),
-    {ok, Req2, undefined}.
-
-%%====================================================================
-%% 内部函数
-%%====================================================================
-
-%% @private 获取允许的方法
--spec allowed_methods(atom()) -> binary().
-allowed_methods(jsonrpc) -> <<"POST, OPTIONS">>;
-allowed_methods(agent_card) -> <<"GET, OPTIONS">>;
-allowed_methods(_) -> <<"POST, GET, OPTIONS">>.
+read_body(Req0, Max, Acc) ->
+    case cowboy_req:read_body(Req0, #{length => 1024 * 1024}) of
+        {ok, Data, Req} when byte_size(Acc) + byte_size(Data) =< Max ->
+            {ok, <<Acc/binary, Data/binary>>, Req};
+        {more, Data, Req} when byte_size(Acc) + byte_size(Data) =< Max ->
+            read_body(Req, Max, <<Acc/binary, Data/binary>>);
+        {_, _, Req} ->
+            {error, too_large, Req}
+    end.

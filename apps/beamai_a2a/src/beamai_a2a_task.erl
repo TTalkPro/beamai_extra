@@ -1,431 +1,473 @@
 %%%-------------------------------------------------------------------
-%%% @doc A2A Task 管理模块
+%%% @doc A2A 1.0 任务进程
 %%%
-%%% 管理 A2A 任务的生命周期，包括创建、状态转换、产出物管理。
-%%% 每个 Task 是一个 gen_server 进程，维护自己的状态。
+%%% 每个任务一个 gen_server，持有：
+%%% - 状态（atom）、状态消息、状态时间；
+%%% - history：Message 列表（用户消息 + 带消息的状态更新），按时间序输出；
+%%% - artifacts：按 artifactId 归并，支持 append / lastChunk 分块；
+%%% - 订阅者：每次状态 / 产物变化都按发生顺序发给订阅者，并交给推送模块；
+%%% - 执行器进程：由 {@link run/2} 起，任务进程监控它；取消时杀掉，
+%%%   崩溃且任务未到终态时置 FAILED。
 %%%
-%%% == Task 生命周期 ==
+%%% == 状态机 ==
 %%%
 %%% ```
-%%%                    ┌──────────────┐
-%%%                    │  submitted   │  任务已提交
-%%%                    └──────┬───────┘
-%%%                           │
-%%%                           ▼
-%%%                    ┌──────────────┐
-%%%             ┌──────│   working    │──────┐
-%%%             │      └──────┬───────┘      │
-%%%             │             │              │
-%%%             ▼             ▼              ▼
-%%%    ┌────────────────┐  ┌──────────┐  ┌────────────┐
-%%%    │ input-required │  │completed │  │   failed   │
-%%%    └────────┬───────┘  └──────────┘  └────────────┘
-%%%             │                               │
-%%%             │ (用户提供输入)                   │
-%%%             └────────────────┬──────────────┘
-%%%                              ▼
-%%%                    ┌──────────────┐
-%%%                    │   canceled   │  (可随时取消)
-%%%                    └──────────────┘
+%%% SUBMITTED ─┬─> WORKING ─┬─> COMPLETED / FAILED / CANCELED / REJECTED（终态）
+%%%            │            ├─> INPUT_REQUIRED / AUTH_REQUIRED（中断态）─> WORKING …
+%%%            └────────────┴─> 任何非 SUBMITTED 状态
+%%% '''
+%%% 终态之后不再接受任何变化；WORKING → WORKING 允许（进度消息）。
+%%%
+%%% == 订阅事件 ==
+%%%
+%%% 订阅者收到：
 %%% ```
+%%% {a2a_task_event, TaskId, status_update | artifact_update,
+%%%  EventJson, CurrentState}
+%%% '''
+%%% EventJson 是 TaskStatusUpdateEvent / TaskArtifactUpdateEvent（未包 StreamResponse）。
 %%%
-%%% == 使用示例 ==
+%%% == 执行器辅助 ==
 %%%
-%%% ```erlang
-%%% %% 创建任务
-%%% {ok, TaskPid} = beamai_a2a_task:start_link(#{
-%%%     message => Message,
-%%%     context_id => ContextId
-%%% }).
-%%%
-%%% %% 获取任务状态
-%%% {ok, Task} = beamai_a2a_task:get(TaskPid).
-%%%
-%%% %% 更新状态
-%%% ok = beamai_a2a_task:update_status(TaskPid, working).
-%%% ok = beamai_a2a_task:update_status(TaskPid, {completed, Result}).
-%%%
-%%% %% 添加产出物
-%%% ok = beamai_a2a_task:add_artifact(TaskPid, Artifact).
-%%% ```
-%%%
+%%% 执行器里直接调用：`working/1,2'、`complete/2'、`fail/2'、`request_input/2'、
+%%% `request_auth/2'、`reject/2'、`add_artifact/2'、`append_artifact/4'。
 %%% @end
 %%%-------------------------------------------------------------------
 -module(beamai_a2a_task).
 
 -behaviour(gen_server).
 
-%% 避免与 erlang:get/1 冲突
--compile({no_auto_import,[get/1]}).
+-compile({no_auto_import, [get/1]}).
 
-%% API 导出
 -export([
     start_link/1,
     start/1,
-    create/1,
+    stop/1,
+
+    %% 查询
     get/1,
     get_id/1,
-    update_status/2,
+
+    %% 订阅
+    subscribe/1,
+    unsubscribe/1,
+
+    %% 状态与内容
+    set_status/3,
     add_message/2,
     add_artifact/2,
+    append_artifact/4,
     cancel/1,
-    stop/1
+    run/2,
+
+    %% 执行器辅助
+    working/1,
+    working/2,
+    complete/2,
+    fail/2,
+    request_input/2,
+    request_auth/2,
+    reject/2
 ]).
 
-%% gen_server 回调
--export([
-    init/1,
-    handle_call/3,
-    handle_cast/2,
-    handle_info/2,
-    terminate/2,
-    code_change/3
-]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
-%% 包含类型定义
--include_lib("beamai_core/include/beamai_common.hrl").
+-define(CALL_TIMEOUT, 10000).
 
-%% Task 状态记录
--record(task_state, {
+-record(st, {
     id :: binary(),
-    context_id :: binary() | undefined,
-    status :: beamai_a2a_types:task_state(),
+    context_id :: binary(),
+    owner :: binary(),
+    tenant :: binary() | undefined,
+    state = submitted :: beamai_a2a_types:task_state(),
     status_message :: map() | undefined,
-    history :: [map()],
-    artifacts :: [map()],
-    messages :: [map()],
-    metadata :: map(),
-    agent_ref :: pid() | undefined,  %% 关联的 Agent 进程
-    created_at :: non_neg_integer(),
-    updated_at :: non_neg_integer()
+    status_ts :: integer(),
+    history = [] :: [map()],                       %% newest-first
+    artifacts = [] :: [{binary(), map()}],         %% newest-first，按 id 归并
+    metadata = #{} :: map(),
+    subscribers = #{} :: #{pid() => reference()},
+    executor :: {pid(), reference()} | undefined,
+    retention :: non_neg_integer() | infinity,
+    created_at :: integer()
 }).
 
 %%====================================================================
-%% API
+%% 生命周期
 %%====================================================================
 
-%% @doc 启动 Task 进程（带链接）
+%% @doc 启动任务进程
 %%
-%% @param Opts 配置选项
-%%   - message: 初始消息（可选）
-%%   - context_id: 上下文 ID（可选）
-%%   - task_id: 任务 ID（可选，默认自动生成）
-%%   - metadata: 元数据（可选）
-%% @returns {ok, Pid} | {error, Reason}
+%% Opts：
+%% - `context_id'（必需）、`task_id'（缺省生成）、`owner'（缺省 anonymous）、
+%%   `tenant'、`metadata'；
+%% - `message'：首条用户消息（已校验的 JSON）；
+%% - `retention'：到终态后保留多久（毫秒，缺省 infinity）。
 -spec start_link(map()) -> {ok, pid()} | {error, term()}.
 start_link(Opts) ->
     gen_server:start_link(?MODULE, Opts, []).
 
-%% @doc 启动 Task 进程（不带链接）
+%% @doc 启动任务进程（不链接）
 -spec start(map()) -> {ok, pid()} | {error, term()}.
 start(Opts) ->
     gen_server:start(?MODULE, Opts, []).
 
-%% @doc 创建任务（便捷函数）
-%%
-%% 创建任务并返回任务数据（非进程）。
-%% 用于需要立即获取任务数据的场景。
--spec create(map()) -> {ok, map()}.
-create(Opts) ->
-    {ok, Pid} = start(Opts),
-    get(Pid).
-
-%% @doc 获取任务当前状态
-%%
-%% @param TaskRef Task 进程引用（pid 或注册名）
-%% @returns {ok, TaskMap} | {error, Reason}
--spec get(pid() | atom()) -> {ok, map()} | {error, term()}.
-get(TaskRef) ->
-    try
-        gen_server:call(TaskRef, get_task, ?DEFAULT_TIMEOUT)
-    catch
-        exit:{noproc, _} -> {error, task_not_found};
-        exit:{timeout, _} -> {error, timeout}
-    end.
-
-%% @doc 获取任务 ID
--spec get_id(pid() | atom()) -> {ok, binary()} | {error, term()}.
-get_id(TaskRef) ->
-    try
-        gen_server:call(TaskRef, get_id, ?DEFAULT_TIMEOUT)
-    catch
-        exit:{noproc, _} -> {error, task_not_found};
-        exit:{timeout, _} -> {error, timeout}
-    end.
-
-%% @doc 更新任务状态
-%%
-%% @param TaskRef Task 进程引用
-%% @param NewStatus 新状态，可以是：
-%%   - atom: working, completed, failed, canceled, input_required, auth_required
-%%   - {State, Message}: 带消息的状态
-%%   - {State, Message, Artifacts}: 带消息和产出物的状态
-%% @returns ok | {error, Reason}
--spec update_status(pid() | atom(), term()) -> ok | {error, term()}.
-update_status(TaskRef, NewStatus) ->
-    try
-        gen_server:call(TaskRef, {update_status, NewStatus}, ?DEFAULT_TIMEOUT)
-    catch
-        exit:{noproc, _} -> {error, task_not_found};
-        exit:{timeout, _} -> {error, timeout}
-    end.
-
-%% @doc 添加消息到任务历史
-%%
-%% @param TaskRef Task 进程引用
-%% @param Message 消息 map
-%% @returns ok | {error, Reason}
--spec add_message(pid() | atom(), map()) -> ok | {error, term()}.
-add_message(TaskRef, Message) ->
-    try
-        gen_server:call(TaskRef, {add_message, Message}, ?DEFAULT_TIMEOUT)
-    catch
-        exit:{noproc, _} -> {error, task_not_found};
-        exit:{timeout, _} -> {error, timeout}
-    end.
-
-%% @doc 添加产出物
-%%
-%% @param TaskRef Task 进程引用
-%% @param Artifact 产出物 map
-%% @returns ok | {error, Reason}
--spec add_artifact(pid() | atom(), map()) -> ok | {error, term()}.
-add_artifact(TaskRef, Artifact) ->
-    try
-        gen_server:call(TaskRef, {add_artifact, Artifact}, ?DEFAULT_TIMEOUT)
-    catch
-        exit:{noproc, _} -> {error, task_not_found};
-        exit:{timeout, _} -> {error, timeout}
-    end.
-
-%% @doc 取消任务
-%%
-%% @param TaskRef Task 进程引用
-%% @returns ok | {error, Reason}
--spec cancel(pid() | atom()) -> ok | {error, term()}.
-cancel(TaskRef) ->
-    update_status(TaskRef, canceled).
-
 %% @doc 停止任务进程
--spec stop(pid() | atom()) -> ok.
-stop(TaskRef) ->
-    gen_server:stop(TaskRef, normal, ?DEFAULT_TIMEOUT).
+-spec stop(pid()) -> ok.
+stop(Task) ->
+    try gen_server:stop(Task, normal, ?CALL_TIMEOUT)
+    catch exit:_ -> ok
+    end.
 
 %%====================================================================
-%% gen_server 回调
+%% 查询
 %%====================================================================
 
-%% @private
-init(Opts) ->
-    Now = erlang:system_time(millisecond),
+%% @doc 任务快照（字段见 {@link beamai_a2a_convert}）
+-spec get(pid()) -> {ok, map()} | {error, task_not_found}.
+get(Task) ->
+    call(Task, get).
 
-    %% 生成或使用提供的 Task ID
-    TaskId = maps:get(task_id, Opts, beamai_id:gen_id(<<"task">>)),
-    ContextId = maps:get(context_id, Opts, undefined),
-    Metadata = maps:get(metadata, Opts, #{}),
+%% @doc 任务 ID
+-spec get_id(pid()) -> {ok, binary()} | {error, task_not_found}.
+get_id(Task) ->
+    call(Task, get_id).
 
-    %% 初始消息
-    InitMessage = maps:get(message, Opts, undefined),
-    Messages = case InitMessage of
-        undefined -> [];
-        Msg -> [Msg]
-    end,
+%%====================================================================
+%% 订阅
+%%====================================================================
 
-    State = #task_state{
-        id = TaskId,
-        context_id = ContextId,
-        status = submitted,
-        status_message = undefined,
-        history = [],
-        artifacts = [],
-        messages = Messages,
-        metadata = Metadata,
-        agent_ref = undefined,
-        created_at = Now,
-        updated_at = Now
-    },
+%% @doc 订阅调用者，原子地返回当前快照（订阅之后的变化一个不漏）
+-spec subscribe(pid()) -> {ok, map()} | {error, task_not_found}.
+subscribe(Task) ->
+    call(Task, {subscribe, self()}).
 
-    {ok, State}.
-
-%% @private
-handle_call(get_task, _From, State) ->
-    TaskMap = state_to_map(State),
-    {reply, {ok, TaskMap}, State};
-
-handle_call(get_id, _From, #task_state{id = Id} = State) ->
-    {reply, {ok, Id}, State};
-
-handle_call({update_status, NewStatus}, _From, State) ->
-    case do_update_status(NewStatus, State) of
-        {ok, NewState} ->
-            {reply, ok, NewState};
-        {error, Reason} ->
-            {reply, {error, Reason}, State}
-    end;
-
-handle_call({add_message, Message}, _From, State) ->
-    #task_state{messages = Messages} = State,
-    %% newest-first 存储：prepend O(1)，读时（state_to_map）统一 reverse。
-    %% 见 do_update_status/state_to_map 的同款约定。旧写法 `Messages ++ [Message]`
-    %% 每次 O(n)，任务生命周期内 O(n²)。
-    NewState = State#task_state{
-        messages = [Message | Messages],
-        updated_at = erlang:system_time(millisecond)
-    },
-    {reply, ok, NewState};
-
-handle_call({add_artifact, Artifact}, _From, State) ->
-    #task_state{artifacts = Artifacts} = State,
-    %% 确保 Artifact 有 ID
-    ArtifactWithId = ensure_artifact_id(Artifact),
-    %% newest-first 存储：prepend O(1)（同上）
-    NewState = State#task_state{
-        artifacts = [ArtifactWithId | Artifacts],
-        updated_at = erlang:system_time(millisecond)
-    },
-    {reply, ok, NewState};
-
-handle_call(_Request, _From, State) ->
-    {reply, {error, unknown_request}, State}.
-
-%% @private
-handle_cast(_Msg, State) ->
-    {noreply, State}.
-
-%% @private
-handle_info(_Info, State) ->
-    {noreply, State}.
-
-%% @private
-terminate(_Reason, _State) ->
+%% @doc 退订调用者
+-spec unsubscribe(pid()) -> ok.
+unsubscribe(Task) ->
+    _ = call(Task, {unsubscribe, self()}),
     ok.
 
-%% @private
-code_change(_OldVsn, State, _Extra) ->
-    {ok, State}.
-
 %%====================================================================
-%% 内部函数
+%% 状态与内容
 %%====================================================================
 
-%% @private 确保 Artifact 有 ID
-ensure_artifact_id(Artifact) ->
-    case maps:is_key(artifact_id, Artifact) of
-        true -> Artifact;
-        false ->
-            Id = beamai_id:gen_id(<<"artifact">>),
-            Artifact#{artifact_id => Id}
+%% @doc 设置状态，可带一条 agent 消息（会进 history）
+-spec set_status(pid(), beamai_a2a_types:task_state(), map() | iodata() | undefined) ->
+    ok | {error, term()}.
+set_status(Task, State, Message) ->
+    call(Task, {set_status, State, Message}).
+
+%% @doc 追加一条用户消息到 history
+-spec add_message(pid(), map()) -> ok | {error, term()}.
+add_message(Task, Message) ->
+    call(Task, {add_message, Message}).
+
+%% @doc 添加（或整体替换同 id 的）产物
+%%
+%% Artifact 可以是完整的 Artifact JSON，也可以是文本 / Part / Part 列表
+%% （自动生成 artifactId）。
+-spec add_artifact(pid(), term()) -> ok | {error, term()}.
+add_artifact(Task, Artifact) ->
+    append_artifact(Task, Artifact, false, true).
+
+%% @doc 产物分块：Append = true 时把 parts 接到同 id 产物之后
+-spec append_artifact(pid(), term(), boolean(), boolean()) -> ok | {error, term()}.
+append_artifact(Task, Artifact, Append, LastChunk) ->
+    call(Task, {artifact, normalize_artifact(Artifact), Append, LastChunk}).
+
+%% @doc 取消任务（终态返回 {error, not_cancelable}）
+-spec cancel(pid()) -> ok | {error, not_cancelable | task_not_found}.
+cancel(Task) ->
+    call(Task, cancel).
+
+%% @doc 在独立进程里跑执行器函数（任务进程监控它）
+-spec run(pid(), fun(() -> term())) -> ok | {error, term()}.
+run(Task, Fun) when is_function(Fun, 0) ->
+    call(Task, {run, Fun}).
+
+%%====================================================================
+%% 执行器辅助
+%%====================================================================
+
+%% @doc 置 WORKING
+-spec working(pid()) -> ok | {error, term()}.
+working(Task) -> set_status(Task, working, undefined).
+
+%% @doc 置 WORKING 并带一条进度消息
+-spec working(pid(), map() | iodata()) -> ok | {error, term()}.
+working(Task, Message) -> set_status(Task, working, Message).
+
+%% @doc 产出结果并置 COMPLETED
+%%
+%% Content：文本 / Part / Part 列表 / 完整 Artifact / undefined（只改状态）。
+-spec complete(pid(), term()) -> ok | {error, term()}.
+complete(Task, undefined) ->
+    set_status(Task, completed, undefined);
+complete(Task, Content) ->
+    case add_artifact(Task, Content) of
+        ok -> set_status(Task, completed, undefined);
+        Error -> Error
     end.
 
-%% @private 执行状态更新
-do_update_status(NewStatus, State) ->
-    #task_state{status = CurrentStatus} = State,
+%% @doc 置 FAILED（原因写进状态消息）
+-spec fail(pid(), term()) -> ok | {error, term()}.
+fail(Task, Reason) ->
+    set_status(Task, failed, reason_text(Reason)).
 
-    %% 检查是否允许状态转换
-    case can_transition(CurrentStatus, extract_state(NewStatus)) of
+%% @doc 置 INPUT_REQUIRED（问题写进状态消息）
+-spec request_input(pid(), map() | iodata()) -> ok | {error, term()}.
+request_input(Task, Question) ->
+    set_status(Task, input_required, Question).
+
+%% @doc 置 AUTH_REQUIRED（说明写进状态消息）
+-spec request_auth(pid(), map() | iodata()) -> ok | {error, term()}.
+request_auth(Task, Explanation) ->
+    set_status(Task, auth_required, Explanation).
+
+%% @doc 置 REJECTED
+-spec reject(pid(), map() | iodata()) -> ok | {error, term()}.
+reject(Task, Reason) ->
+    set_status(Task, rejected, Reason).
+
+%%====================================================================
+%% gen_server
+%%====================================================================
+
+init(Opts) ->
+    Now = beamai_a2a_types:now_ms(),
+    St0 = #st{
+        id = maps:get(task_id, Opts, beamai_id:gen_id(<<"task">>)),
+        context_id = maps:get(context_id, Opts),
+        owner = maps:get(owner, Opts, <<"anonymous">>),
+        tenant = maps:get(tenant, Opts, undefined),
+        metadata = maps:get(metadata, Opts, #{}),
+        retention = maps:get(retention, Opts, infinity),
+        status_ts = Now,
+        created_at = Now
+    },
+    St = case maps:get(message, Opts, undefined) of
+        undefined -> St0;
+        Msg -> St0#st{history = [stamp(Msg, St0)]}
+    end,
+    {ok, St}.
+
+handle_call(get, _From, St) ->
+    {reply, {ok, snapshot(St)}, St};
+handle_call(get_id, _From, St) ->
+    {reply, {ok, St#st.id}, St};
+
+handle_call({subscribe, Pid}, _From, #st{subscribers = Subs} = St) ->
+    Subs1 = case maps:is_key(Pid, Subs) of
+        true -> Subs;
+        false -> Subs#{Pid => erlang:monitor(process, Pid)}
+    end,
+    {reply, {ok, snapshot(St)}, St#st{subscribers = Subs1}};
+handle_call({unsubscribe, Pid}, _From, St) ->
+    {reply, ok, drop_subscriber(Pid, St)};
+
+handle_call({set_status, State, Message}, _From, St) ->
+    case transition(State, St) of
+        ok ->
+            {reply, ok, apply_status(State, Message, St)};
+        {error, _} = Error ->
+            {reply, Error, St}
+    end;
+
+handle_call({add_message, Msg}, _From, #st{state = S} = St) ->
+    case beamai_a2a_types:is_terminal_state(S) of
+        true -> {reply, {error, terminal_state}, St};
+        false -> {reply, ok, St#st{history = [stamp(Msg, St) | St#st.history]}}
+    end;
+
+handle_call({artifact, Art, Append, LastChunk}, _From, #st{state = S} = St) ->
+    case beamai_a2a_types:is_terminal_state(S) of
         true ->
-            Now = erlang:system_time(millisecond),
-
-            %% 构建历史记录
-            HistoryEntry = #{
-                state => CurrentStatus,
-                timestamp => State#task_state.updated_at
-            },
-
-            %% 解析新状态
-            {NewState, NewMessage, NewArtifacts} = parse_new_status(NewStatus),
-
-            %% 更新状态（history/artifacts 均 newest-first 存储，读时 reverse）
-            UpdatedState = State#task_state{
-                status = NewState,
-                status_message = NewMessage,
-                history = [HistoryEntry | State#task_state.history],
-                artifacts = case NewArtifacts of
-                    undefined -> State#task_state.artifacts;
-                    %% NewArtifacts 是按时间序的小批量；reverse 后 prepend，
-                    %% 使存储保持 newest-first、且 ++ 成本只与批量大小相关（非全表 O(n)）。
-                    _ -> lists:reverse(NewArtifacts) ++ State#task_state.artifacts
-                end,
-                updated_at = Now
-            },
-            {ok, UpdatedState};
+            {reply, {error, terminal_state}, St};
         false ->
-            {error, {invalid_transition, CurrentStatus, extract_state(NewStatus)}}
+            St1 = merge_artifact(Art, Append, St),
+            Event = beamai_a2a_convert:artifact_update(#{
+                task_id => St#st.id,
+                context_id => St#st.context_id,
+                artifact => Art,
+                append => Append,
+                last_chunk => LastChunk
+            }),
+            {reply, ok, broadcast(artifact_update, Event, St1)}
+    end;
+
+handle_call(cancel, _From, #st{state = S} = St) ->
+    case beamai_a2a_types:is_terminal_state(S) of
+        true ->
+            {reply, {error, not_cancelable}, St};
+        false ->
+            St1 = kill_executor(St),
+            {reply, ok, apply_status(canceled, undefined, St1)}
+    end;
+
+handle_call({run, Fun}, _From, #st{executor = undefined, state = S} = St) ->
+    case beamai_a2a_types:is_terminal_state(S) of
+        true ->
+            {reply, {error, terminal_state}, St};
+        false ->
+            {Pid, Ref} = spawn_monitor(Fun),
+            {reply, ok, St#st{executor = {Pid, Ref}}}
+    end;
+handle_call({run, _Fun}, _From, St) ->
+    {reply, {error, executor_running}, St};
+
+handle_call(_Req, _From, St) ->
+    {reply, {error, unknown_request}, St}.
+
+handle_cast(_Msg, St) ->
+    {noreply, St}.
+
+handle_info({'DOWN', Ref, process, _Pid, Reason}, #st{executor = {_, Ref}} = St) ->
+    St1 = St#st{executor = undefined},
+    case {Reason, beamai_a2a_types:is_terminal_state(St#st.state)} of
+        {_, true} ->
+            {noreply, St1};
+        {normal, false} ->
+            {noreply, St1};
+        {killed, false} ->
+            {noreply, St1};
+        {_, false} ->
+            Msg = <<"executor crashed: ", (beamai_a2a_utils:format_error(crash_reason(Reason)))/binary>>,
+            {noreply, apply_status(failed, Msg, St1)}
+    end;
+handle_info({'DOWN', _Ref, process, Pid, _Reason}, St) ->
+    {noreply, drop_subscriber(Pid, St)};
+handle_info(retention_expired, St) ->
+    {stop, normal, St};
+handle_info(_Info, St) ->
+    {noreply, St}.
+
+terminate(_Reason, St) ->
+    _ = kill_executor(St),
+    ok.
+
+code_change(_OldVsn, St, _Extra) ->
+    {ok, St}.
+
+%%====================================================================
+%% 内部
+%%====================================================================
+
+call(Task, Req) ->
+    try gen_server:call(Task, Req, ?CALL_TIMEOUT)
+    catch
+        exit:{noproc, _} -> {error, task_not_found};
+        exit:{normal, _} -> {error, task_not_found};
+        exit:{shutdown, _} -> {error, task_not_found}
     end.
 
-%% @private 从复合状态提取状态原子
-extract_state(State) when is_atom(State) -> State;
-extract_state({State, _}) -> State;
-extract_state({State, _, _}) -> State.
-
-%% @private 解析新状态
-parse_new_status(State) when is_atom(State) ->
-    {State, undefined, undefined};
-parse_new_status({State, Message}) ->
-    {State, Message, undefined};
-parse_new_status({State, Message, Artifacts}) ->
-    {State, Message, Artifacts}.
-
-%% @private 检查状态转换是否有效
-%%
-%% 规则：
-%% - 终态（completed, failed, canceled, rejected）不能转换到其他状态
-%% - submitted 只能转到 working, rejected, canceled
-%% - working 可以转到 input_required, auth_required, completed, failed, canceled
-%% - input_required 可以转到 working, canceled
-%% - auth_required 可以转到 working, canceled
-can_transition(CurrentState, NewState) ->
-    case {CurrentState, NewState} of
-        %% 终态不能转换
-        {completed, _} -> false;
-        {failed, _} -> false;
-        {canceled, _} -> false;
-        {rejected, _} -> false;
-
-        %% submitted 的有效转换
-        {submitted, working} -> true;
-        {submitted, rejected} -> true;
-        {submitted, canceled} -> true;
-
-        %% working 的有效转换
-        {working, input_required} -> true;
-        {working, auth_required} -> true;
-        {working, completed} -> true;
-        {working, failed} -> true;
-        {working, canceled} -> true;
-
-        %% input_required 的有效转换
-        {input_required, working} -> true;
-        {input_required, canceled} -> true;
-        {input_required, completed} -> true;
-        {input_required, failed} -> true;
-
-        %% auth_required 的有效转换
-        {auth_required, working} -> true;
-        {auth_required, canceled} -> true;
-
-        %% 其他转换无效
-        _ -> false
+transition(_New, #st{state = Cur}) when Cur =:= completed; Cur =:= failed;
+                                         Cur =:= canceled; Cur =:= rejected ->
+    {error, {invalid_transition, Cur}};
+transition(submitted, #st{state = Cur}) when Cur =/= submitted ->
+    {error, {invalid_transition, Cur}};
+transition(New, _St) ->
+    case lists:member(New, beamai_a2a_types:task_states()) of
+        true -> ok;
+        false -> {error, {invalid_state, New}}
     end.
 
-%% @private 将状态记录转换为 map
-%%
-%% history/artifacts/messages 内部按 **newest-first** 存储（写时 prepend O(1)），
-%% 这里是唯一的读出口，统一 reverse 还原成时间序（oldest-first）后交给调用方。
-%% 改动这三处存储序时务必同步这里，否则客户端看到的顺序会翻转。
-state_to_map(#task_state{} = State) ->
+apply_status(State, Message0, St) ->
+    Now = beamai_a2a_types:now_ms(),
+    Message = case Message0 of
+        undefined -> undefined;
+        _ -> stamp(agent_message(Message0), St)
+    end,
+    History = case Message of
+        undefined -> St#st.history;
+        _ -> [Message | St#st.history]
+    end,
+    St1 = St#st{state = State, status_message = Message, status_ts = Now, history = History},
+    Event = beamai_a2a_convert:status_update(#{
+        task_id => St#st.id,
+        context_id => St#st.context_id,
+        state => State,
+        message => Message,
+        timestamp => Now
+    }),
+    St2 = broadcast(status_update, Event, St1),
+    maybe_schedule_retention(St2).
+
+maybe_schedule_retention(#st{state = S, retention = R} = St) when is_integer(R) ->
+    case beamai_a2a_types:is_terminal_state(S) of
+        true -> erlang:send_after(R, self(), retention_expired), St;
+        false -> St
+    end;
+maybe_schedule_retention(St) ->
+    St.
+
+broadcast(Kind, Event, #st{id = Id, state = State, subscribers = Subs} = St) ->
+    maps:foreach(fun(Pid, _) -> Pid ! {a2a_task_event, Id, Kind, Event, State} end, Subs),
+    _ = beamai_a2a_push:notify(Id, beamai_a2a_convert:stream_response(Kind, Event)),
+    St.
+
+drop_subscriber(Pid, #st{subscribers = Subs} = St) ->
+    case maps:take(Pid, Subs) of
+        {Ref, Subs1} ->
+            erlang:demonitor(Ref, [flush]),
+            St#st{subscribers = Subs1};
+        error ->
+            St
+    end.
+
+kill_executor(#st{executor = {Pid, Ref}} = St) ->
+    erlang:demonitor(Ref, [flush]),
+    exit(Pid, kill),
+    St#st{executor = undefined};
+kill_executor(St) ->
+    St.
+
+merge_artifact(#{<<"artifactId">> := Id} = Art, Append, #st{artifacts = Arts} = St) ->
+    case lists:keyfind(Id, 1, Arts) of
+        {Id, Old} when Append ->
+            Parts = maps:get(<<"parts">>, Old, []) ++ maps:get(<<"parts">>, Art, []),
+            Merged = maps:merge(Old, maps:remove(<<"parts">>, Art)),
+            St#st{artifacts = lists:keyreplace(Id, 1, Arts, {Id, Merged#{<<"parts">> => Parts}})};
+        {Id, _Old} ->
+            St#st{artifacts = lists:keyreplace(Id, 1, Arts, {Id, Art})};
+        false ->
+            St#st{artifacts = [{Id, Art} | Arts]}
+    end.
+
+normalize_artifact(#{<<"artifactId">> := _, <<"parts">> := _} = Art) ->
+    Art;
+normalize_artifact(Content) ->
+    beamai_a2a_convert:new_artifact(Content, #{}).
+
+agent_message(#{<<"parts">> := _} = Msg) ->
+    Defaults = #{
+        <<"messageId">> => beamai_a2a_convert:generate_message_id(),
+        <<"role">> => <<"ROLE_AGENT">>
+    },
+    maps:merge(Defaults, Msg);
+agent_message(Text) ->
+    beamai_a2a_convert:new_message(agent, beamai_a2a_convert:to_parts(Text)).
+
+stamp(Msg, #st{id = Id, context_id = Ctx}) ->
+    Msg#{<<"taskId">> => Id, <<"contextId">> => Ctx}.
+
+snapshot(St) ->
     #{
-        id => State#task_state.id,
-        context_id => State#task_state.context_id,
-        status => #{
-            state => State#task_state.status,
-            message => State#task_state.status_message,
-            timestamp => State#task_state.updated_at
-        },
-        history => lists:reverse(State#task_state.history),
-        artifacts => lists:reverse(State#task_state.artifacts),
-        messages => lists:reverse(State#task_state.messages),
-        metadata => State#task_state.metadata,
-        created_at => State#task_state.created_at,
-        updated_at => State#task_state.updated_at
+        id => St#st.id,
+        context_id => St#st.context_id,
+        owner => St#st.owner,
+        tenant => St#st.tenant,
+        state => St#st.state,
+        status_message => St#st.status_message,
+        status_timestamp => St#st.status_ts,
+        history => lists:reverse(St#st.history),
+        artifacts => [A || {_, A} <- lists:reverse(St#st.artifacts)],
+        metadata => St#st.metadata,
+        created_at => St#st.created_at
     }.
+
+reason_text(R) when is_binary(R) -> R;
+reason_text(#{<<"parts">> := _} = Msg) -> Msg;
+reason_text(R) -> beamai_a2a_utils:format_error(R).
+
+crash_reason({Reason, Stack}) when is_list(Stack) -> Reason;
+crash_reason(Reason) -> Reason.

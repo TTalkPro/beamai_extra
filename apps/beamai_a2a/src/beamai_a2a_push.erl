@@ -1,589 +1,404 @@
 %%%-------------------------------------------------------------------
-%%% @doc A2A Push Notifications 模块
+%%% @doc A2A 1.0 推送通知（Webhook）
 %%%
-%%% 实现 A2A 协议的 Push Notifications (Webhook) 功能。
-%%% 当任务状态改变时，通过 HTTP POST 发送通知到已注册的 webhook URL。
+%%% - 每个任务可有多份 `TaskPushNotificationConfig'（以 `{TaskId, ConfigId}' 为键）；
+%%% - 任务每产生一个事件（statusUpdate / artifactUpdate），向该任务的每份配置
+%%%   `POST' 一个 StreamResponse：
+%%%   ```
+%%%   Content-Type: application/a2a+json
+%%%   Authorization: <scheme> <credentials>      （配置里有 authentication 时）
+%%%   X-A2A-Notification-Token: <token>          （配置里有 token 时）
+%%%   '''
+%%% - 每份配置一个投递进程，事件按产生顺序投递；失败按指数退避重试，
+%%%   至少投递一次（接收端应幂等）；
+%%% - SSRF 闸：缺省拒绝回环、私网、链路本地、CGNAT 地址与 `localhost'，
+%%%   主机名会先解析再检查；`allow_private => true' 放开（测试用）。
 %%%
-%%% == 功能 ==
-%%%
-%%% - Webhook URL 注册和管理
-%%% - 任务状态变更通知
-%%% - 认证支持（Bearer Token）
-%%% - 失败重试机制（指数退避）
-%%% - 事件过滤（仅通知特定状态变化）
-%%%
-%%% == 使用示例 ==
-%%%
-%%% ```erlang
-%%% %% 注册 webhook
-%%% Config = #{
-%%%     url => <<"https://example.com/webhook">>,
-%%%     token => <<"secret-token">>,  %% 可选，用于 Bearer 认证
-%%%     events => [completed, failed]  %% 可选，默认 all
-%%% },
-%%% ok = beamai_a2a_push:register(TaskId, Config).
-%%%
-%%% %% 发送通知（由任务状态更新时自动调用）
-%%% ok = beamai_a2a_push:notify(TaskId, Task).
-%%%
-%%% %% 获取 webhook 配置
-%%% {ok, Config} = beamai_a2a_push:get_config(TaskId).
-%%%
-%%% %% 取消注册
-%%% ok = beamai_a2a_push:unregister(TaskId).
-%%% ```
-%%%
+%%% 配置在任务进程结束时由 server 清掉（{@link delete_task/1}）。
 %%% @end
 %%%-------------------------------------------------------------------
 -module(beamai_a2a_push).
 
 -behaviour(gen_server).
 
-%% 避免与 erlang:get/1 冲突
--compile({no_auto_import,[get/1]}).
-
-%% API 导出
 -export([
     start_link/0,
     start_link/1,
     stop/0,
 
-    %% Webhook 管理
-    register/2,
-    register/3,
-    unregister/1,
-    get_config/1,
-    list_webhooks/0,
-    list_webhooks/1,
+    %% 配置 CRUD
+    create/3,
+    get/2,
+    list/3,
+    delete/2,
+    delete_task/1,
 
-    %% 通知发送
+    %% 投递
     notify/2,
-    notify_async/2,
 
-    %% 统计信息
+    %% 工具
+    check_url/2,
     stats/0
 ]).
 
-%% gen_server 回调
--export([
-    init/1,
-    handle_call/3,
-    handle_cast/2,
-    handle_info/2,
-    terminate/2,
-    code_change/3
-]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
--include_lib("beamai_core/include/beamai_common.hrl").
+-compile({no_auto_import, [get/1]}).
 
-%% 常量定义
 -define(SERVER, ?MODULE).
--define(TABLE, beamai_a2a_push_registry).       %% Webhook 注册表
--define(RETRY_TABLE, beamai_a2a_push_retries).  %% 重试追踪表
--define(PUSH_RETRY_COUNT, 3).                  %% 默认重试次数
--define(PUSH_RETRY_DELAY, 1000).               %% 初始重试延迟（毫秒）
--define(PUSH_MAX_RETRY_DELAY, 30000).          %% 最大重试延迟（毫秒）
--define(PUSH_HTTP_TIMEOUT, 10000).             %% HTTP 请求超时（毫秒）
+-define(TABLE, beamai_a2a_push_configs).
+-define(CALL_TIMEOUT, 10000).
+-define(DEFAULT_RETRIES, 3).
+-define(DEFAULT_RETRY_DELAY, 1000).
+-define(MAX_RETRY_DELAY, 30000).
+-define(HTTP_TIMEOUT, 10000).
 
-%% 服务器状态
 -record(state, {
-    config :: map(),  %% 服务配置
-    stats :: map()    %% 统计信息
-}).
-
-%% Webhook 配置记录
--record(webhook, {
-    task_id :: binary(),              %% 任务 ID
-    url :: binary(),                  %% Webhook URL
-    token :: binary() | undefined,    %% Bearer Token（可选）
-    events :: [atom()] | all,         %% 订阅的事件列表
-    retry_count :: non_neg_integer(), %% 最大重试次数
-    created_at :: non_neg_integer()   %% 创建时间戳
+    workers = #{} :: #{{binary(), binary()} => pid()},
+    monitors = #{} :: #{reference() => {binary(), binary()}},
+    retries :: non_neg_integer(),
+    retry_delay :: pos_integer(),
+    stats = #{sent => 0, failed => 0, retries => 0} :: map()
 }).
 
 %%====================================================================
-%% API - 服务生命周期
+%% 生命周期
 %%====================================================================
 
-%% @doc 启动 Push Notifications 服务
+%% @doc 启动推送服务
 -spec start_link() -> {ok, pid()} | {error, term()}.
 start_link() ->
     start_link(#{}).
 
-%% @doc 启动 Push Notifications 服务（带配置）
-%%
-%% @param Config 服务配置（预留）
-%% @returns {ok, Pid} | {error, Reason}
+%% @doc 启动推送服务（Opts：retries、retry_delay）
 -spec start_link(map()) -> {ok, pid()} | {error, term()}.
-start_link(Config) ->
-    gen_server:start_link({local, ?SERVER}, ?MODULE, Config, []).
+start_link(Opts) ->
+    gen_server:start_link({local, ?SERVER}, ?MODULE, Opts, []).
 
-%% @doc 停止服务
+%% @doc 停止
 -spec stop() -> ok.
 stop() ->
     gen_server:stop(?SERVER).
 
 %%====================================================================
-%% API - Webhook 管理
+%% 配置 CRUD
 %%====================================================================
 
-%% @doc 为任务注册 webhook
+%% @doc 新建配置
 %%
-%% @param TaskId 任务 ID
-%% @param Config webhook 配置
-%%   - url: webhook URL（必需）
-%%   - token: Bearer token（可选）
-%%   - events: 要通知的事件列表（可选，默认 all）
-%%   - retry_count: 重试次数（可选，默认 3）
-%% @returns ok | {error, Reason}
--spec register(binary(), map()) -> ok | {error, term()}.
-register(TaskId, Config) ->
-    register(TaskId, Config, #{}).
+%% Config 是已校验的 TaskPushNotificationConfig JSON；`id' 缺省生成。
+%% Opts：`max_configs'（缺省 10）、`allow_private'（缺省 false）。
+-spec create(binary(), map(), map()) -> {ok, map()} | {error, term()}.
+create(TaskId, Config, Opts) ->
+    case check_url(maps:get(<<"url">>, Config), maps:get(allow_private, Opts, false)) of
+        ok -> gen_server:call(?SERVER, {create, TaskId, Config, Opts}, ?CALL_TIMEOUT);
+        Error -> Error
+    end.
 
-%% @doc 为任务注册 webhook（带额外选项）
--spec register(binary(), map(), map()) -> ok | {error, term()}.
-register(TaskId, Config, _Opts) ->
-    gen_server:call(?SERVER, {register, TaskId, Config}, ?DEFAULT_TIMEOUT).
+%% @doc 查一份配置
+-spec get(binary(), binary()) -> {ok, map()} | {error, not_found}.
+get(TaskId, Id) ->
+    case ets:lookup(?TABLE, {TaskId, Id}) of
+        [{_, Cfg, _}] -> {ok, Cfg};
+        [] -> {error, not_found}
+    end.
 
-%% @doc 取消任务的 webhook 注册
--spec unregister(binary()) -> ok | {error, term()}.
-unregister(TaskId) ->
-    gen_server:call(?SERVER, {unregister, TaskId}, ?DEFAULT_TIMEOUT).
+%% @doc 列出某任务的配置（按创建顺序分页）
+-spec list(binary(), pos_integer() | undefined, binary() | undefined) ->
+    {ok, [map()], binary()} | {error, invalid_page_token}.
+list(TaskId, PageSize0, PageToken) ->
+    PageSize = case PageSize0 of
+        N when is_integer(N), N > 0 -> min(N, 100);
+        _ -> 100
+    end,
+    All = lists:keysort(1, [{Created, Cfg} || [Cfg, Created] <-
+                            ets:match(?TABLE, {{TaskId, '_'}, '$1', '$2'})]),
+    case decode_offset(PageToken) of
+        {ok, Offset} ->
+            Rest = safe_nthtail(Offset, All),
+            {Page, Remaining} = safe_split(PageSize, Rest),
+            Next = case Remaining of
+                [] -> <<>>;
+                _ -> encode_offset(Offset + PageSize)
+            end,
+            {ok, [Cfg || {_, Cfg} <- Page], Next};
+        error ->
+            {error, invalid_page_token}
+    end.
 
-%% @doc 获取任务的 webhook 配置
--spec get_config(binary()) -> {ok, map()} | {error, not_found}.
-get_config(TaskId) ->
-    gen_server:call(?SERVER, {get_config, TaskId}, ?DEFAULT_TIMEOUT).
+%% @doc 删一份配置（幂等）
+-spec delete(binary(), binary()) -> ok.
+delete(TaskId, Id) ->
+    gen_server:call(?SERVER, {delete, TaskId, Id}, ?CALL_TIMEOUT).
 
-%% @doc 列出所有 webhook
--spec list_webhooks() -> [map()].
-list_webhooks() ->
-    gen_server:call(?SERVER, list_webhooks, ?DEFAULT_TIMEOUT).
-
-%% @doc 列出指定任务的 webhook
--spec list_webhooks(binary()) -> [map()].
-list_webhooks(TaskId) ->
-    gen_server:call(?SERVER, {list_webhooks, TaskId}, ?DEFAULT_TIMEOUT).
+%% @doc 删某任务的全部配置
+-spec delete_task(binary()) -> ok.
+delete_task(TaskId) ->
+    case whereis(?SERVER) of
+        undefined -> ok;
+        _ -> gen_server:cast(?SERVER, {delete_task, TaskId})
+    end.
 
 %%====================================================================
-%% API - 通知发送
+%% 投递
 %%====================================================================
 
-%% @doc 发送任务状态通知（同步）
-%%
-%% @param TaskId 任务 ID
-%% @param Task 任务数据
-%% @returns ok | {error, Reason}
--spec notify(binary(), map()) -> ok | {error, term()}.
-notify(TaskId, Task) ->
-    gen_server:call(?SERVER, {notify, TaskId, Task}, ?DEFAULT_TIMEOUT * 2).
+%% @doc 把一个 StreamResponse 投给任务的全部配置（异步；没有配置时零开销）
+-spec notify(binary(), map()) -> ok.
+notify(TaskId, StreamResponse) ->
+    case ets:info(?TABLE, size) of
+        undefined -> ok;
+        0 -> ok;
+        _ ->
+            case ets:match(?TABLE, {{TaskId, '_'}, '_', '_'}) of
+                [] -> ok;
+                _ -> gen_server:cast(?SERVER, {notify, TaskId, StreamResponse})
+            end
+    end.
 
-%% @doc 发送任务状态通知（异步）
-%%
-%% 异步发送通知，不等待结果。适用于不需要确认的场景。
-%%
-%% @param TaskId 任务 ID
-%% @param Task 任务数据
-%% @returns ok
--spec notify_async(binary(), map()) -> ok.
-notify_async(TaskId, Task) ->
-    gen_server:cast(?SERVER, {notify, TaskId, Task}).
-
-%%====================================================================
-%% API - 统计信息
-%%====================================================================
-
-%% @doc 获取统计信息
-%%
-%% 返回包含以下字段的 map：
-%% - notifications_sent: 成功发送的通知数
-%% - notifications_failed: 失败的通知数
-%% - retries: 重试次数
-%% - webhooks_registered: 当前注册的 webhook 数
-%% - table_size: 注册表大小
-%% - retry_table_size: 重试表大小
+%% @doc 统计
 -spec stats() -> map().
 stats() ->
-    gen_server:call(?SERVER, stats, ?DEFAULT_TIMEOUT).
+    gen_server:call(?SERVER, stats, ?CALL_TIMEOUT).
 
 %%====================================================================
-%% gen_server 回调
+%% SSRF 闸
 %%====================================================================
 
-%% @private 初始化服务
-init(Config) ->
-    %% 创建 Webhook 注册表
-    ets:new(?TABLE, [
-        named_table,
-        public,
-        set,
-        {keypos, #webhook.task_id},
-        {read_concurrency, true}
-    ]),
+%% @doc 校验 webhook URL（scheme 与目标地址）
+-spec check_url(binary(), boolean()) -> ok | {error, {invalid_webhook_url, binary()}}.
+check_url(Url, AllowPrivate) ->
+    case uri_string:parse(Url) of
+        #{scheme := Scheme, host := Host} when Scheme =:= <<"https">>; Scheme =:= <<"http">> ->
+            case AllowPrivate of
+                true -> ok;
+                false -> check_host(Host)
+            end;
+        #{} ->
+            {error, {invalid_webhook_url, <<"scheme must be http or https">>}};
+        _ ->
+            {error, {invalid_webhook_url, <<"malformed URL">>}}
+    end.
 
-    %% 创建重试追踪表
-    ets:new(?RETRY_TABLE, [
-        named_table,
-        public,
-        set,
-        {read_concurrency, true}
-    ]),
+check_host(Host0) ->
+    Host = string:trim(Host0, both, "[]"),
+    case string:lowercase(Host) of
+        <<"localhost">> -> private_error();
+        <<"localhost.", _/binary>> -> private_error();
+        _ ->
+            Addrs = case inet:parse_address(binary_to_list(Host)) of
+                {ok, Ip} -> [Ip];
+                {error, _} -> resolve(binary_to_list(Host))
+            end,
+            case Addrs of
+                [] -> {error, {invalid_webhook_url, <<"host does not resolve">>}};
+                _ ->
+                    case lists:any(fun is_private/1, Addrs) of
+                        true -> private_error();
+                        false -> ok
+                    end
+            end
+    end.
 
-    State = #state{
-        config = Config,
-        stats = #{
-            notifications_sent => 0,
-            notifications_failed => 0,
-            retries => 0,
-            webhooks_registered => 0
-        }
-    },
+resolve(Host) ->
+    V4 = case inet:getaddrs(Host, inet) of {ok, A} -> A; _ -> [] end,
+    V6 = case inet:getaddrs(Host, inet6) of {ok, B} -> B; _ -> [] end,
+    V4 ++ V6.
 
-    {ok, State}.
+private_error() ->
+    {error, {invalid_webhook_url, <<"private, loopback or link-local addresses are not allowed">>}}.
 
-%% @private 处理同步调用
-handle_call({register, TaskId, Config}, _From, State) ->
-    case do_register(TaskId, Config) of
-        ok ->
-            NewStats = maps:update_with(
-                webhooks_registered,
-                fun(V) -> V + 1 end,
-                State#state.stats
-            ),
-            {reply, ok, State#state{stats = NewStats}};
-        {error, Reason} ->
-            {reply, {error, Reason}, State}
+is_private({0, _, _, _}) -> true;
+is_private({10, _, _, _}) -> true;
+is_private({127, _, _, _}) -> true;
+is_private({169, 254, _, _}) -> true;
+is_private({172, B, _, _}) when B >= 16, B =< 31 -> true;
+is_private({192, 168, _, _}) -> true;
+is_private({100, B, _, _}) when B >= 64, B =< 127 -> true;
+is_private({0, 0, 0, 0, 0, 0, 0, 0}) -> true;
+is_private({0, 0, 0, 0, 0, 0, 0, 1}) -> true;
+is_private({0, 0, 0, 0, 0, 16#ffff, A, B}) ->
+    is_private({A bsr 8, A band 255, B bsr 8, B band 255});
+is_private({A, _, _, _, _, _, _, _}) when A band 16#fe00 =:= 16#fc00 -> true;
+is_private({A, _, _, _, _, _, _, _}) when A band 16#ffc0 =:= 16#fe80 -> true;
+is_private(_) -> false.
+
+%%====================================================================
+%% gen_server
+%%====================================================================
+
+init(Opts) ->
+    process_flag(trap_exit, true),
+    ets:new(?TABLE, [named_table, protected, set, {read_concurrency, true}]),
+    {ok, #state{
+        retries = maps:get(retries, Opts, ?DEFAULT_RETRIES),
+        retry_delay = maps:get(retry_delay, Opts, ?DEFAULT_RETRY_DELAY)
+    }}.
+
+handle_call({create, TaskId, Config, Opts}, _From, S) ->
+    Max = maps:get(max_configs, Opts, 10),
+    Count = length(ets:match(?TABLE, {{TaskId, '_'}, '_', '_'})),
+    Id = case maps:get(<<"id">>, Config, undefined) of
+        undefined -> beamai_id:gen_id(<<"push">>);
+        Given -> Given
+    end,
+    Exists = ets:member(?TABLE, {TaskId, Id}),
+    case Exists orelse Count < Max of
+        true ->
+            Cfg = Config#{<<"id">> => Id, <<"taskId">> => TaskId},
+            Created = erlang:unique_integer([monotonic]),
+            ets:insert(?TABLE, {{TaskId, Id}, Cfg, Created}),
+            S1 = stop_worker({TaskId, Id}, S),
+            {reply, {ok, Cfg}, S1};
+        false ->
+            {reply, {error, too_many_configs}, S}
     end;
 
-handle_call({unregister, TaskId}, _From, State) ->
-    case do_unregister(TaskId) of
-        ok ->
-            NewStats = maps:update_with(
-                webhooks_registered,
-                fun(V) -> max(0, V - 1) end,
-                State#state.stats
-            ),
-            {reply, ok, State#state{stats = NewStats}};
-        {error, Reason} ->
-            {reply, {error, Reason}, State}
+handle_call({delete, TaskId, Id}, _From, S) ->
+    ets:delete(?TABLE, {TaskId, Id}),
+    {reply, ok, stop_worker({TaskId, Id}, S)};
+
+handle_call(stats, _From, S) ->
+    {reply, (S#state.stats)#{configs => ets:info(?TABLE, size),
+                             workers => map_size(S#state.workers)}, S};
+
+handle_call(_Req, _From, S) ->
+    {reply, {error, unknown_request}, S}.
+
+handle_cast({notify, TaskId, Payload}, S) ->
+    Keys = [{TaskId, Id} || [Id] <- ets:match(?TABLE, {{TaskId, '$1'}, '_', '_'})],
+    S1 = lists:foldl(fun(Key, Acc) ->
+        {Pid, Acc1} = ensure_worker(Key, Acc),
+        Pid ! {deliver, Payload},
+        Acc1
+    end, S, Keys),
+    {noreply, S1};
+
+handle_cast({delete_task, TaskId}, S) ->
+    Keys = [{TaskId, Id} || [Id] <- ets:match(?TABLE, {{TaskId, '$1'}, '_', '_'})],
+    S1 = lists:foldl(fun(Key, Acc) ->
+        ets:delete(?TABLE, Key),
+        stop_worker(Key, Acc)
+    end, S, Keys),
+    {noreply, S1};
+
+handle_cast({stat, Key, N}, S) ->
+    {noreply, S#state{stats = maps:update_with(Key, fun(V) -> V + N end, N, S#state.stats)}};
+
+handle_cast(_Msg, S) ->
+    {noreply, S}.
+
+handle_info({'DOWN', Ref, process, _Pid, _Reason}, S) ->
+    case maps:take(Ref, S#state.monitors) of
+        {Key, Mons} ->
+            {noreply, S#state{monitors = Mons, workers = maps:remove(Key, S#state.workers)}};
+        error ->
+            {noreply, S}
     end;
+handle_info({'EXIT', _Pid, _Reason}, S) ->
+    {noreply, S};
+handle_info(_Info, S) ->
+    {noreply, S}.
 
-handle_call({get_config, TaskId}, _From, State) ->
-    Result = do_get_config(TaskId),
-    {reply, Result, State};
-
-handle_call(list_webhooks, _From, State) ->
-    Webhooks = do_list_webhooks(),
-    {reply, Webhooks, State};
-
-handle_call({list_webhooks, TaskId}, _From, State) ->
-    Webhooks = do_list_webhooks(TaskId),
-    {reply, Webhooks, State};
-
-handle_call({notify, TaskId, Task}, _From, State) ->
-    {Result, NewStats} = do_notify(TaskId, Task, State#state.stats),
-    {reply, Result, State#state{stats = NewStats}};
-
-handle_call(stats, _From, State) ->
-    BaseStats = State#state.stats,
-    FullStats = BaseStats#{
-        table_size => ets:info(?TABLE, size),
-        retry_table_size => ets:info(?RETRY_TABLE, size)
-    },
-    {reply, FullStats, State};
-
-handle_call(_Request, _From, State) ->
-    {reply, {error, unknown_request}, State}.
-
-%% @private 处理异步消息
-handle_cast({notify, TaskId, Task}, State) ->
-    {_Result, NewStats} = do_notify(TaskId, Task, State#state.stats),
-    {noreply, State#state{stats = NewStats}};
-
-handle_cast(_Msg, State) ->
-    {noreply, State}.
-
-%% @private 处理系统消息
-handle_info({retry, TaskId, Task, Attempt}, State) ->
-    %% 处理重试请求
-    {_Result, NewStats} = do_retry_notify(TaskId, Task, Attempt, State#state.stats),
-    {noreply, State#state{stats = NewStats}};
-
-handle_info(_Info, State) ->
-    {noreply, State}.
-
-%% @private 终止回调
-terminate(_Reason, _State) ->
-    ets:delete(?TABLE),
-    ets:delete(?RETRY_TABLE),
+terminate(_Reason, S) ->
+    maps:foreach(fun(_, Pid) -> exit(Pid, shutdown) end, S#state.workers),
     ok.
 
-%% @private 代码升级
-code_change(_OldVsn, State, _Extra) ->
-    {ok, State}.
+code_change(_OldVsn, S, _Extra) ->
+    {ok, S}.
 
 %%====================================================================
-%% 内部函数 - Webhook 管理
+%% 投递进程
 %%====================================================================
 
-%% @private 注册 webhook
-do_register(TaskId, Config) ->
-    case maps:get(url, Config, undefined) of
+ensure_worker(Key, #state{workers = W} = S) ->
+    case maps:get(Key, W, undefined) of
+        Pid when is_pid(Pid) ->
+            {Pid, S};
         undefined ->
-            {error, missing_url};
-        Url ->
-            Webhook = #webhook{
-                task_id = TaskId,
-                url = normalize_url(Url),
-                token = maps:get(token, Config, undefined),
-                events = normalize_events(maps:get(events, Config, all)),
-                retry_count = maps:get(retry_count, Config, ?PUSH_RETRY_COUNT),
-                created_at = erlang:system_time(millisecond)
-            },
-            ets:insert(?TABLE, Webhook),
-            ok
+            Server = self(),
+            Retries = S#state.retries,
+            Delay = S#state.retry_delay,
+            {Pid, Ref} = spawn_opt(fun() -> worker_loop(Key, Server, Retries, Delay) end,
+                                   [link, monitor]),
+            {Pid, S#state{workers = W#{Key => Pid},
+                          monitors = (S#state.monitors)#{Ref => Key}}}
     end.
 
-%% @private 取消注册
-do_unregister(TaskId) ->
-    case ets:lookup(?TABLE, TaskId) of
-        [] ->
-            {error, not_found};
-        _ ->
-            ets:delete(?TABLE, TaskId),
-            ets:delete(?RETRY_TABLE, TaskId),
-            ok
+stop_worker(Key, #state{workers = W} = S) ->
+    case maps:take(Key, W) of
+        {Pid, W1} ->
+            Pid ! stop,
+            S#state{workers = W1};
+        error ->
+            S
     end.
 
-%% @private 获取配置
-do_get_config(TaskId) ->
-    case ets:lookup(?TABLE, TaskId) of
-        [] ->
-            {error, not_found};
-        [Webhook] ->
-            {ok, webhook_to_map(Webhook)}
-    end.
-
-%% @private 列出所有 webhook
-do_list_webhooks() ->
-    ets:foldl(
-        fun(Webhook, Acc) ->
-            [webhook_to_map(Webhook) | Acc]
-        end,
-        [],
-        ?TABLE
-    ).
-
-%% @private 列出指定任务的 webhook
-do_list_webhooks(TaskId) ->
-    case ets:lookup(?TABLE, TaskId) of
-        [] -> [];
-        [Webhook] -> [webhook_to_map(Webhook)]
-    end.
-
-%%====================================================================
-%% 内部函数 - 通知发送
-%%====================================================================
-
-%% @private 发送通知
-do_notify(TaskId, Task, Stats) ->
-    case ets:lookup(?TABLE, TaskId) of
-        [] ->
-            %% 没有注册的 webhook，直接返回
-            {ok, Stats};
-        [Webhook] ->
-            %% 检查事件过滤
-            TaskState = get_task_state(Task),
-            case should_notify(TaskState, Webhook#webhook.events) of
-                true ->
-                    send_notification(TaskId, Task, Webhook, Stats);
-                false ->
-                    {ok, Stats}
+worker_loop(Key, Server, Retries, Delay) ->
+    receive
+        stop ->
+            ok;
+        {deliver, Payload} ->
+            case ets:lookup(?TABLE, Key) of
+                [{_, Cfg, _}] ->
+                    deliver(Cfg, Payload, 0, Server, Retries, Delay),
+                    worker_loop(Key, Server, Retries, Delay);
+                [] ->
+                    ok
             end
     end.
 
-%% @private 重试发送通知
-do_retry_notify(TaskId, Task, Attempt, Stats) ->
-    case ets:lookup(?TABLE, TaskId) of
-        [] ->
-            {ok, Stats};
-        [Webhook] ->
-            case Attempt > Webhook#webhook.retry_count of
-                true ->
-                    %% 超过重试次数，标记失败
-                    NewStats = maps:update_with(
-                        notifications_failed,
-                        fun(V) -> V + 1 end,
-                        Stats
-                    ),
-                    ets:delete(?RETRY_TABLE, TaskId),
-                    {{error, max_retries_exceeded}, NewStats};
-                false ->
-                    %% 继续重试
-                    RetryStats = maps:update_with(retries, fun(V) -> V + 1 end, Stats),
-                    send_notification(TaskId, Task, Webhook, RetryStats)
-            end
+deliver(Cfg, Payload, Attempt, Server, Retries, Delay) ->
+    Body = beamai_utils:encode_json(Payload),
+    case post(Cfg, Body) of
+        ok ->
+            gen_server:cast(Server, {stat, sent, 1});
+        {error, _Reason} when Attempt < Retries ->
+            gen_server:cast(Server, {stat, retries, 1}),
+            receive
+                stop -> exit(normal)
+            after min(Delay bsl Attempt, ?MAX_RETRY_DELAY) ->
+                deliver(Cfg, Payload, Attempt + 1, Server, Retries, Delay)
+            end;
+        {error, _Reason} ->
+            gen_server:cast(Server, {stat, failed, 1})
     end.
 
-%% @private 发送 HTTP 通知
-send_notification(TaskId, Task, Webhook, Stats) ->
-    Url = Webhook#webhook.url,
-    Payload = build_payload(TaskId, Task),
-    ExtraHeaders = build_auth_headers(Webhook#webhook.token),
-
-    case do_http_post(Url, ExtraHeaders, Payload) of
-        {ok, _Response} ->
-            %% 成功
-            NewStats = maps:update_with(
-                notifications_sent,
-                fun(V) -> V + 1 end,
-                Stats
-            ),
-            ets:delete(?RETRY_TABLE, TaskId),
-            {ok, NewStats};
-        {error, Reason} ->
-            %% 失败，安排重试
-            Attempt = get_retry_attempt(TaskId),
-            case Attempt < Webhook#webhook.retry_count of
-                true ->
-                    schedule_retry(TaskId, Task, Attempt + 1),
-                    {{error, {retry_scheduled, Reason}}, Stats};
-                false ->
-                    NewStats = maps:update_with(
-                        notifications_failed,
-                        fun(V) -> V + 1 end,
-                        Stats
-                    ),
-                    ets:delete(?RETRY_TABLE, TaskId),
-                    {{error, Reason}, NewStats}
-            end
-    end.
-
-%% @private 构建请求 payload
-%%
-%% 使用 beamai_a2a_convert 模块将 Task 转换为 JSON 格式
-build_payload(TaskId, Task) ->
-    Event = #{
-        <<"type">> => <<"TaskStatusUpdateEvent">>,
-        <<"taskId">> => TaskId,
-        <<"task">> => beamai_a2a_convert:task_to_json(Task),
-        <<"timestamp">> => erlang:system_time(millisecond)
-    },
-    beamai_utils:encode_json(Event).
-
-%% @private 构建额外请求头（认证等）
-build_auth_headers(undefined) ->
-    [
-        {<<"User-Agent">>, <<"A2A-Agent/1.0">>}
-    ];
-build_auth_headers(Token) when is_binary(Token) ->
-    [
-        {<<"Authorization">>, <<"Bearer ", Token/binary>>},
-        {<<"User-Agent">>, <<"A2A-Agent/1.0">>}
-    ].
-
-%% @private 发送 HTTP POST 请求
-do_http_post(Url, ExtraHeaders, Body) ->
-    %% 使用 beamai_http 模块
-    %% beamai_http:post/4 签名: post(url(), ContentType, Body, Options)
-    Opts = #{
-        timeout => ?PUSH_HTTP_TIMEOUT,
-        headers => ExtraHeaders
-    },
-    case beamai_http:post(Url, <<"application/json">>, Body, Opts) of
-        {ok, ResponseBody} ->
-            {ok, ResponseBody};
-        {error, Reason} ->
-            {error, Reason}
+post(Cfg, Body) ->
+    Headers0 = case maps:get(<<"authentication">>, Cfg, undefined) of
+        #{<<"scheme">> := Scheme} = Auth ->
+            Cred = maps:get(<<"credentials">>, Auth, <<>>),
+            [{<<"Authorization">>, <<Scheme/binary, " ", Cred/binary>>}];
+        _ -> []
+    end,
+    Headers = case maps:get(<<"token">>, Cfg, undefined) of
+        Token when is_binary(Token) -> [{<<"X-A2A-Notification-Token">>, Token} | Headers0];
+        _ -> Headers0
+    end,
+    Opts = #{timeout => ?HTTP_TIMEOUT, headers => Headers},
+    case beamai_http:post(maps:get(<<"url">>, Cfg), <<"application/a2a+json">>, Body, Opts) of
+        {ok, _} -> ok;
+        {error, _} = Error -> Error
     end.
 
 %%====================================================================
-%% 内部函数 - 重试机制
+%% 分页游标
 %%====================================================================
 
-%% @private 获取重试次数
-get_retry_attempt(TaskId) ->
-    case ets:lookup(?RETRY_TABLE, TaskId) of
-        [] -> 0;
-        [{TaskId, Attempt}] -> Attempt
+encode_offset(N) ->
+    base64:encode(<<"o:", (integer_to_binary(N))/binary>>, #{mode => urlsafe, padding => false}).
+
+decode_offset(undefined) -> {ok, 0};
+decode_offset(<<>>) -> {ok, 0};
+decode_offset(Token) ->
+    try base64:decode(Token, #{mode => urlsafe, padding => false}) of
+        <<"o:", N/binary>> -> {ok, binary_to_integer(N)};
+        _ -> error
+    catch _:_ -> error
     end.
 
-%% @private 安排重试
-%%
-%% 使用指数退避算法计算重试延迟
-schedule_retry(TaskId, Task, Attempt) ->
-    ets:insert(?RETRY_TABLE, {TaskId, Attempt}),
-    Delay = calculate_retry_delay(Attempt),
-    erlang:send_after(Delay, self(), {retry, TaskId, Task, Attempt}).
+safe_nthtail(N, L) when N >= length(L) -> [];
+safe_nthtail(N, L) -> lists:nthtail(N, L).
 
-%% @private 计算重试延迟（指数退避）
-%%
-%% 延迟 = 基础延迟 * 2^(尝试次数-1)
-%% 最大不超过 PUSH_MAX_RETRY_DELAY
-calculate_retry_delay(Attempt) ->
-    Delay = ?PUSH_RETRY_DELAY * (1 bsl (Attempt - 1)),
-    min(Delay, ?PUSH_MAX_RETRY_DELAY).
-
-%%====================================================================
-%% 内部函数 - 事件过滤
-%%====================================================================
-
-%% @private 检查是否应该通知
-should_notify(_State, all) -> true;
-should_notify(State, Events) when is_list(Events) ->
-    lists:member(State, Events).
-
-%% @private 从任务获取状态
-get_task_state(Task) ->
-    Status = maps:get(status, Task, #{}),
-    maps:get(state, Status, unknown).
-
-%%====================================================================
-%% 内部函数 - 数据转换
-%%====================================================================
-
-%% @private 规范化 URL
-normalize_url(Url) when is_binary(Url) -> Url;
-normalize_url(Url) when is_list(Url) -> list_to_binary(Url).
-
-%% @private 规范化事件列表
-%%
-%% 使用 beamai_a2a_types 的安全转换函数，防止 atom 表耗尽攻击。
-%% 无效事件会被过滤掉。
-normalize_events(all) -> all;
-normalize_events(Events) when is_list(Events) ->
-    ValidEvents = [normalize_event(E) || E <- Events],
-    %% 过滤掉 undefined（无效事件）
-    [E || E <- ValidEvents, E =/= undefined];
-normalize_events(_) -> all.
-
-%% @private 规范化单个事件（安全版本）
-%%
-%% 使用白名单验证，防止恶意输入创建任意 atom。
-normalize_event(E) when is_atom(E) ->
-    %% 验证 atom 是否在白名单中
-    case beamai_a2a_types:is_valid_push_event(E) of
-        true -> E;
-        false -> undefined
-    end;
-normalize_event(E) when is_binary(E) ->
-    beamai_a2a_types:binary_to_push_event(E);
-normalize_event(E) when is_list(E) ->
-    %% 先转为 binary 再使用安全转换
-    beamai_a2a_types:binary_to_push_event(list_to_binary(E)).
-
-%% @private 将 webhook 记录转换为 map
-%%
-%% 注意：token 字段被隐藏为 "***"
-webhook_to_map(#webhook{} = W) ->
-    #{
-        task_id => W#webhook.task_id,
-        url => W#webhook.url,
-        token => case W#webhook.token of
-            undefined -> undefined;
-            _ -> <<"***">>  %% 安全：隐藏实际 token
-        end,
-        events => W#webhook.events,
-        retry_count => W#webhook.retry_count,
-        created_at => W#webhook.created_at
-    }.
+safe_split(N, L) when N >= length(L) -> {L, []};
+safe_split(N, L) -> lists:split(N, L).
