@@ -1,5 +1,50 @@
 # Changelog
 
+## [2.6.0] - 2026-12-03
+
+本版把 `beamai_a2a` 整体重写为 **A2A 1.0.0** 实现（设计见
+[designs/a2a_v1.md](designs/a2a_v1.md)，任务清单见 [tasks/a2a_v1.md](tasks/a2a_v1.md)）。
+
+### Added
+
+- **1.0 数据模型**：Task / Message / Part（`text`、`raw`、`url`、`data` 四选一）/ Artifact，
+  枚举 `TASK_STATE_*`、`ROLE_*`，ISO 8601 UTC 毫秒时间戳；`beamai_a2a_convert`
+  负责 proto JSON 编解码与字段校验。
+- **11 个操作**（`beamai_a2a_handler`，绑定无关）：`SendMessage`、`SendStreamingMessage`、
+  `GetTask`、`ListTasks`（筛选 + 游标分页）、`CancelTask`、`SubscribeToTask`、
+  推送配置的增删查列、`GetExtendedAgentCard`。
+- **两种绑定**：JSON-RPC 2.0（PascalCase 方法名）与 HTTP+JSON（REST，
+  `application/a2a+json`）；新增 `beamai_a2a_rest` 做路径与方法路由。
+- **SSE 流式**：`SendStreamingMessage` 与 `SubscribeToTask` 输出 `StreamResponse`
+  （`task` / `message` / `statusUpdate` / `artifactUpdate`），流关闭即结束，无 `final` 字段。
+- **任务中断续接**：状态机含 `INPUT_REQUIRED` / `AUTH_REQUIRED`，支持多轮继续。
+- **推送通知**：每任务可挂多份配置，投递 `StreamResponse`，带认证头与 token、
+  失败重试、SSRF 闸。
+- **名片 1.0**：`/.well-known/agent-card.json`、`supportedInterfaces`、扩展名片、
+  ETag / 304；新增 `beamai_a2a_card_sign`（JCS 规范化 + JWS，支持 ES256 / RS256 / EdDSA）。
+- **版本与扩展协商**：`A2A-Version`、`A2A-Extensions`（含必需扩展）。
+- **多租户与调用者隔离**：任务按认证主体 + `tenant` 划分，越权访问一律 TaskNotFound。
+- **错误表**（新增 `beamai_a2a_errors`）：-32001～-32009 + `google.rpc.ErrorInfo`；
+  REST 错误体为 `google.rpc.Status`。
+- **执行器契约**（新增 `beamai_a2a_executor`）：`fun` 或 `{M, A}`，缺省走 `beamai_agent`。
+- **客户端**：`beamai_a2a_client` 支持两种绑定、接口选择、SSE 流式与全部 11 个操作。
+- **测试**：协议单测 `beamai_a2a_protocol_tests`、真 Cowboy 端到端
+  `beamai_a2a_e2e_tests`、名片签名 `beamai_a2a_card_sign_tests`。
+
+### Changed
+
+- Cowboy 适配器不再「每请求新起一个 server」，任务跨请求可查；`routes/2` 挂到常驻 server。
+- `beamai_a2a_http_handler` 框架无关化：入参 `#{method, path, query, headers, body}`，
+  返回 `{reply, ...}` 或 `{stream, ...}` + `next_chunk/1`。
+- `beamai_a2a_server` 变为注册表（按名字查找 / 注册），`beamai_a2a_task` 为每任务一进程。
+- 同步中文与英文 README 到 A2A 1.0 的用法与限制。
+
+### Removed
+
+- **Breaking**：A2A 0.2/0.3 线协议写法（小写方法名 `message/send`、`kind` 判别、
+  小写状态串、`/.well-known/agent.json`）全部移除，不提供兼容层。
+- gRPC 绑定、任务持久化不在本次范围内。
+
 ## [2.5.0] - 2026-12-01
 
 本版聚焦 beamai_privacy 的类型目录与提示词规则（设计见
