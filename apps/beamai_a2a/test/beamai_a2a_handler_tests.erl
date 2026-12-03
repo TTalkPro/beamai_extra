@@ -40,6 +40,12 @@ executor(#{message := Msg} = Ctx) ->
         <<"fail">> -> {error, broken};
         <<"crash">> -> error(boom);
         <<"block">> -> receive never -> ok end;
+        <<"msg">> -> {message, <<"quick answer">>};
+        <<"emit-then-msg">> ->
+            ok = beamai_a2a_task:working(maps:get(task, Ctx), <<"thinking">>),
+            {message, <<"done thinking">>};
+        <<"slow-msg">> -> timer:sleep(300), {message, <<"late">>};
+        <<"silent">> -> ok;
         <<"stream">> ->
             T = maps:get(task, Ctx),
             ok = beamai_a2a_task:working(T, <<"step 1">>),
@@ -262,11 +268,12 @@ stream_test_() ->
             {stream, St} = ?H:call(S, send_streaming_message, #{<<"message">> => msg(<<"stream">>)}),
             Events = drain(St),
             [First | Rest] = Events,
-            ?assertMatch(#{<<"task">> := #{<<"status">> := #{<<"state">> := <<"TASK_STATE_SUBMITTED">>}}}, First),
+            %% 临时任务在执行器发出第一条带消息的状态时提交：首事件是提交时的 Task 快照
+            ?assertMatch(#{<<"task">> := #{<<"status">> := #{<<"state">> := <<"TASK_STATE_WORKING">>}}}, First),
             Kinds = [hd(maps:keys(E)) || E <- Rest],
-            ?assertEqual([<<"statusUpdate">>, <<"statusUpdate">>, <<"artifactUpdate">>,
+            ?assertEqual([<<"statusUpdate">>, <<"artifactUpdate">>,
                           <<"artifactUpdate">>, <<"statusUpdate">>], Kinds),
-            #{<<"artifactUpdate">> := A2} = lists:nth(4, Rest),
+            #{<<"artifactUpdate">> := A2} = lists:nth(3, Rest),
             ?assertEqual(true, maps:get(<<"append">>, A2)),
             ?assertEqual(true, maps:get(<<"lastChunk">>, A2)),
             #{<<"statusUpdate">> := Last} = lists:last(Rest),
@@ -368,8 +375,116 @@ extended_card_test_() ->
     ]).
 
 %%====================================================================
+%% 只回 Message
+%%====================================================================
+
+message_only_test_() ->
+    with_server(#{}, [
+        {"执行器只回 Message：结果是 message，不留任务", fun(S) ->
+            {ok, #{<<"message">> := M}} = send(S, <<"msg">>),
+            ?assertEqual(<<"quick answer">>, beamai_a2a_convert:message_text(M)),
+            ?assertEqual(<<"ROLE_AGENT">>, maps:get(<<"role">>, M)),
+            ?assert(is_binary(maps:get(<<"contextId">>, M))),
+            ?assertNot(maps:is_key(<<"taskId">>, M)),
+            ?assertMatch({ok, #{<<"totalSize">> := 0}}, ?H:call(S, list_tasks, #{}))
+        end},
+        {"流式只回 Message：单个 message 事件后关流", fun(S) ->
+            {stream, St} = ?H:call(S, send_streaming_message, #{<<"message">> => msg(<<"msg">>)}),
+            ?assertMatch([#{<<"message">> := _}], drain(St))
+        end},
+        {"先发了带消息的状态再回 Message：任务已提交，以该消息完成", fun(S) ->
+            {ok, #{<<"task">> := T}} = send(S, <<"emit-then-msg">>),
+            ?assertEqual(<<"TASK_STATE_COMPLETED">>, state(T)),
+            StatusMsg = maps:get(<<"message">>, maps:get(<<"status">>, T)),
+            ?assertEqual(<<"done thinking">>, beamai_a2a_convert:message_text(StatusMsg))
+        end},
+        {"returnImmediately 下任务一开始就提交，回 Message 退化为完成", fun(S) ->
+            {ok, #{<<"task">> := T}} = send(S, <<"msg">>,
+                #{<<"configuration">> => #{<<"returnImmediately">> => true}}),
+            Id = maps:get(<<"id">>, T),
+            wait_until(fun() ->
+                {ok, G} = ?H:call(S, get_task, #{<<"id">> => Id}),
+                state(G) =:= <<"TASK_STATE_COMPLETED">>
+            end)
+        end}
+    ]).
+
+message_timeout_test_() ->
+    with_server(#{blocking_timeout => 100}, [
+        {"阻塞等待超时：临时任务被提交并返回；之后再回的 Message 让任务完成", fun(S) ->
+            {ok, #{<<"task">> := T}} = send(S, <<"slow-msg">>),
+            ?assertEqual(<<"TASK_STATE_WORKING">>, state(T)),
+            Id = maps:get(<<"id">>, T),
+            wait_until(fun() ->
+                {ok, G} = ?H:call(S, get_task, #{<<"id">> => Id}),
+                state(G) =:= <<"TASK_STATE_COMPLETED">>
+            end)
+        end},
+        {"执行器什么也没说就结束：任务被提交，等到超时返回 WORKING", fun(S) ->
+            {ok, #{<<"task">> := T}} = send(S, <<"silent">>),
+            ?assertEqual(<<"TASK_STATE_WORKING">>, state(T))
+        end}
+    ]).
+
+%%====================================================================
+%% 存储与重建
+%%====================================================================
+
+persistence_test_() ->
+    with_server(#{task_retention => 0, task_idle_timeout => 50}, [
+        {"任务进程退休后仍可查询（读存储）", fun(S) ->
+            {ok, #{<<"task">> := T}} = send(S, <<"hi">>),
+            Id = maps:get(<<"id">>, T),
+            wait_until(fun() -> beamai_a2a_server:live_pid(S, Id) =:= error end),
+            {ok, G} = ?H:call(S, get_task, #{<<"id">> => Id}),
+            ?assertEqual(<<"TASK_STATE_COMPLETED">>, state(G)),
+            ?assertEqual(maps:get(<<"artifacts">>, T), maps:get(<<"artifacts">>, G)),
+            {ok, #{<<"totalSize">> := 1}} = ?H:call(S, list_tasks, #{<<"contextId">> => maps:get(<<"contextId">>, T)}),
+            ?assertMatch({error, {a2a_error, task_not_cancelable, _, _}},
+                         ?H:call(S, cancel_task, #{<<"id">> => Id}))
+        end},
+        {"中断态任务空闲退休后，续接时从存储重建", fun(S) ->
+            {ok, #{<<"task">> := T}} = send(S, <<"ask">>),
+            Id = maps:get(<<"id">>, T),
+            wait_until(fun() -> beamai_a2a_server:live_pid(S, Id) =:= error end),
+            M = (msg(<<"Ada">>))#{<<"taskId">> => Id},
+            {ok, #{<<"task">> := T2}} = ?H:call(S, send_message, #{<<"message">> => M}),
+            ?assertEqual(<<"TASK_STATE_COMPLETED">>, state(T2)),
+            ?assertEqual(3, length(maps:get(<<"history">>, T2)))
+        end},
+        {"推送配置存在存储里，进程退休后仍可读", fun(S) ->
+            {ok, #{<<"task">> := T}} = send(S, <<"ask">>),
+            Id = maps:get(<<"id">>, T),
+            {ok, _} = ?H:call(S, create_push_config,
+                              #{<<"taskId">> => Id, <<"url">> => <<"http://127.0.0.1:1/h">>, <<"id">> => <<"p1">>}),
+            wait_until(fun() -> beamai_a2a_server:live_pid(S, Id) =:= error end),
+            ?assertMatch({ok, #{<<"id">> := <<"p1">>}},
+                         ?H:call(S, get_push_config, #{<<"taskId">> => Id, <<"id">> => <<"p1">>}))
+        end},
+        {"孤儿任务（记录停在 WORKING、进程不在）读取时置 FAILED", fun(S) ->
+            Store = maps:get(store, beamai_a2a_server:config(S)),
+            Now = beamai_a2a_types:now_ms(),
+            ok = beamai_a2a_store:put_task(Store, #{
+                id => <<"task_orphan">>, context_id => <<"c">>, owner => <<"anonymous">>,
+                tenant => undefined, state => working, status_message => undefined,
+                status_timestamp => Now, history => [], artifacts => [], metadata => #{},
+                created_at => Now, updated_at => Now}),
+            {ok, G} = ?H:call(S, get_task, #{<<"id">> => <<"task_orphan">>}),
+            ?assertEqual(<<"TASK_STATE_FAILED">>, state(G))
+        end}
+    ]).
+
+%%====================================================================
 %% 工具
 %%====================================================================
+
+wait_until(F) -> wait_until(F, 100).
+wait_until(_F, 0) -> error(condition_never_met);
+wait_until(F, N) ->
+    case F() of
+        true -> ok;
+        false -> timer:sleep(20), wait_until(F, N - 1)
+    end.
 
 drain(St) ->
     case ?H:stream_next(St, 2000) of

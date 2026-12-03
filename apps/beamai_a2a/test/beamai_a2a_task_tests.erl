@@ -105,3 +105,72 @@ wait_state(P, Want, N) ->
         {ok, #{state := Want}} -> ok;
         _ -> timer:sleep(20), wait_state(P, Want, N - 1)
     end.
+
+%%====================================================================
+%% 临时任务 / 只回 Message
+%%====================================================================
+
+provisional_reply_message_test() ->
+    {ok, Store} = beamai_a2a_store:init(beamai_a2a_store_memory),
+    {ok, P} = ?T:start(#{context_id => <<"c">>, store => Store, provisional => true,
+                         waiter => self()}),
+    {ok, #{id := Id, provisional := true}} = ?T:subscribe(P),
+    Ref = monitor(process, P),
+    %% 不带消息的进度静默吸收：不发事件、不写存储
+    ok = ?T:working(P),
+    ?assertEqual({error, not_found}, beamai_a2a_store:get_task(Store, Id)),
+    ok = ?T:reply_message(P, <<"hi there">>),
+    receive {a2a_task_event, Id, message, M, _} ->
+        ?assertEqual(<<"hi there">>, beamai_a2a_convert:message_text(M))
+    after 1000 -> error(no_message)
+    end,
+    receive {'DOWN', Ref, process, P, normal} -> ok after 1000 -> error(not_stopped) end,
+    ?assertEqual({error, not_found}, beamai_a2a_store:get_task(Store, Id)),
+    beamai_a2a_store:terminate(Store).
+
+provisional_commit_on_visible_event_test() ->
+    {ok, Store} = beamai_a2a_store:init(beamai_a2a_store_memory),
+    {ok, P} = ?T:start(#{context_id => <<"c">>, store => Store, provisional => true,
+                         waiter => self()}),
+    {ok, #{id := Id}} = ?T:subscribe(P),
+    ok = ?T:working(P, <<"visible progress">>),
+    receive {a2a_task_event, Id, task, Snap, submitted} ->
+        ?assertEqual(false, maps:get(provisional, Snap))
+    after 1000 -> error(no_commit)
+    end,
+    receive {a2a_task_event, Id, status_update, _, working} -> ok after 1000 -> error(no_status) end,
+    ?assertMatch({ok, #{state := working}}, beamai_a2a_store:get_task(Store, Id)),
+    %% 已提交后回 Message → 以该消息完成
+    ok = ?T:reply_message(P, <<"final">>),
+    {ok, #{state := completed, status_message := SM}} = ?T:get(P),
+    ?assertEqual(<<"final">>, beamai_a2a_convert:message_text(SM)),
+    ?T:stop(P),
+    beamai_a2a_store:terminate(Store).
+
+provisional_dies_with_waiter_test() ->
+    Waiter = spawn(fun() -> receive stop -> ok end end),
+    {ok, P} = ?T:start(#{context_id => <<"c">>, provisional => true, waiter => Waiter}),
+    Ref = monitor(process, P),
+    Waiter ! stop,
+    receive {'DOWN', Ref, process, P, normal} -> ok after 1000 -> error(not_stopped) end.
+
+restore_orphan_fails_test() ->
+    {ok, Store} = beamai_a2a_store:init(beamai_a2a_store_memory),
+    Now = beamai_a2a_types:now_ms(),
+    Rec = #{id => <<"t-r">>, context_id => <<"c">>, owner => <<"o">>, tenant => undefined,
+            state => working, status_message => undefined, status_timestamp => Now,
+            history => [], artifacts => [], metadata => #{}, created_at => Now, updated_at => Now},
+    {ok, P} = ?T:start(#{restore => Rec, store => Store}),
+    {ok, #{state := failed}} = ?T:get(P),
+    ?assertMatch({ok, #{state := failed}}, beamai_a2a_store:get_task(Store, <<"t-r">>)),
+    %% 中断态记录照原样重建
+    {ok, P2} = ?T:start(#{restore => Rec#{id => <<"t-i">>, state => input_required}, store => Store}),
+    {ok, #{state := input_required}} = ?T:get(P2),
+    ?T:stop(P), ?T:stop(P2),
+    beamai_a2a_store:terminate(Store).
+
+idle_retire_test() ->
+    {ok, P} = ?T:start(#{context_id => <<"c">>, idle_timeout => 50}),
+    Ref = monitor(process, P),
+    ok = ?T:request_input(P, <<"?">>),
+    receive {'DOWN', Ref, process, P, normal} -> ok after 1000 -> error(not_retired) end.

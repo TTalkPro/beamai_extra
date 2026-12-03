@@ -14,7 +14,7 @@
 | 1.0 数据模型（Task / Message / Part / Artifact / 事件 / StreamResponse） | gRPC 绑定（要 HTTP/2 + protobuf 运行时，另立项） |
 | JSON-RPC 2.0 绑定，方法名 PascalCase | 0.3 线协议兼容 |
 | HTTP+JSON（REST）绑定 | OAuth / OIDC / mTLS 的**实际校验**（只在名片里声明） |
-| SSE 流式：`SendStreamingMessage`、`SubscribeToTask` | 任务持久化（仍在内存，进程级） |
+| SSE 流式：`SendStreamingMessage`、`SubscribeToTask` | （存储接口见 [a2a_v1_store_message.md](a2a_v1_store_message.md)） |
 | `ListTasks`（筛选 + 游标分页 + 调用者隔离） | |
 | 推送配置 CRUD（每任务多份），投递 `StreamResponse` | |
 | `A2A-Version` 协商、`A2A-Extensions` 与 required 扩展 | |
@@ -98,7 +98,8 @@
    `task_id`、`context_id`、`message`、`history`、`extensions`、`tenant`、`metadata`。
    返回值约定：`{ok, Text | Parts | Artifact}` → 产物 + 完成；`{input_required, Text}`、
    `{auth_required, Text}`、`{rejected, Text}`、`{error, Reason}` → 对应状态；
-   `ok` → 执行器自管状态。不支持"只回 Message 不建任务"：SendMessage 一律返回 Task。
+   `ok` → 执行器自管状态；`{message, Content}` → 只回 Message（2.6.0 之后加入，
+   见 [a2a_v1_store_message.md](a2a_v1_store_message.md)）。
    任务在执行器运行中（WORKING）再收到消息 → UnsupportedOperation。
    执行器崩溃 → `TASK_STATE_FAILED`。取消时杀掉执行进程。
    缺省执行器沿用旧行为：取最后一条用户消息的文本跑 `beamai_agent:run/2`。
@@ -120,9 +121,9 @@
    `X-A2A-Notification-Token: <token>`（有 token 时；1.0 正文没写 token 的传法，沿用 0.3 的头名）。指数退避重试；
    默认拒绝回环 / 私网 / 链路本地地址（`allow_private_webhooks => true` 放开，测试用）。
    能力未声明 pushNotifications → PushNotificationNotSupported。
-10. **版本**。读 `A2A-Version` 头或 `?A2A-Version=` 查询参数；空或缺省按规范视为 0.3；
-    支持列表缺省 `[<<"1.0">>]`，不支持 → VersionNotSupported（data 带 supportedVersions）。
-    宿主可设 `default_version => <<"1.0">>` 让缺头请求按 1.0 处理（宽松模式）。
+10. **版本**。读 `A2A-Version` 头或 `?A2A-Version=` 查询参数；只实现 1.0，缺头或空值
+    按 1.0 处理（2.6.0 之后的调整，2.6.0 里按规范视为 0.3 并拒绝）；明确写了支持列表
+    （缺省 `[<<"1.0">>]`）之外的版本 → VersionNotSupported（data 带 supportedVersions）。
 11. **扩展**。读 `A2A-Extensions`（逗号分隔）。名片里 `required = true` 而请求未声明
     → ExtensionSupportRequired。生效的扩展 URI 交给执行器，并在响应头
     `A2A-Extensions` 回显。

@@ -1,5 +1,15 @@
 # BeamAI Extra - Task List
 
+## beamai_a2a：存储接口、只回 Message、只认 1.0（2026-12-03）
+
+> 目标：缺 `A2A-Version` 头按 1.0（不再有 0.3 的概念）；任务与推送配置走存储接口
+> `beamai_a2a_store`（缺省内存，可换持久化），任务进程写穿、可退休可重建；执行器可只回
+> 一条 Message（临时任务：首个对外可见动作才提交）。设计见
+> [designs/a2a_v1_store_message.md](designs/a2a_v1_store_message.md)，任务见
+> [tasks/a2a_v1_store_message.md](tasks/a2a_v1_store_message.md)。
+
+- [x] M1–M10 全部完成（随 v2.7.0 发布）
+
 ## beamai_a2a 升级到 A2A 1.0（2026-12-02）
 
 > 目标：把 `beamai_a2a` 从旧的 0.2/0.3 之前写法整体升级到 A2A **1.0.0**（以

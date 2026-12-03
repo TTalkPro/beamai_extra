@@ -18,10 +18,12 @@ Erlang 实现：服务端 + 客户端，支持 JSON-RPC 2.0 与 HTTP+JSON（REST
   JWS 签名（JCS 规范化，ES256 / RS256 / EdDSA）
 - `A2A-Version` 协商、`A2A-Extensions` 与必需扩展、多租户 `tenant`
 - 调用者隔离：任务按认证主体 + tenant 划分，别人的任务一律 TaskNotFound
+- 存储接口：任务与推送配置经 `beamai_a2a_store` 读写，缺省内存实现，可换持久化
+- 执行器可只回一条 Message（不建任务），也可开任务做流式与多轮
 - 错误码 -32001～-32009 + `google.rpc.ErrorInfo`；REST 错误体为 `google.rpc.Status`
 - API Key 认证与限流（沿用 `beamai_a2a_auth` / `beamai_a2a_rate_limit`）
 
-不包含：gRPC 绑定、0.3 线协议兼容、任务持久化。
+只实现 1.0（缺 `A2A-Version` 头按 1.0 处理）。不包含：gRPC 绑定、0.3 线协议兼容。
 
 ## 快速开始：服务端
 
@@ -70,10 +72,11 @@ Dispatch = cowboy_router:compile([{'_', Routes}]),
 | `executor` | beamai_agent | `fun(Ctx) -> Result` 或 `{Module, Arg}` |
 | `agent_config` | `#{}` | 缺省执行器传给 `beamai_agent:new/1` 的配置 |
 | `streaming` / `push_notifications` | `true` | 能力开关 |
-| `supported_versions` | `[<<"1.0">>]` | 接受的 `A2A-Version` |
-| `default_version` | `undefined` | 缺头时按哪个版本处理；`undefined` = 按规范视为 0.3（即拒绝） |
+| `store` | `{beamai_a2a_store_memory, #{}}` | 存储实现，见下文 |
+| `supported_versions` | `[<<"1.0">>]` | 接受的 `A2A-Version`（缺头按 1.0） |
 | `blocking_timeout` | `60000` | 阻塞 `SendMessage` 最长等待（毫秒） |
-| `task_retention` | `infinity` | 任务到终态后保留多久（毫秒），之后查询返回 TaskNotFound |
+| `task_retention` | `60000` | 终态任务进程在内存里留多久（毫秒）；记录仍在存储 |
+| `task_idle_timeout` | `300000` | 中断态、无人订阅的任务进程多久后退休（续接时从存储重建） |
 | `max_push_configs` | `10` | 每任务推送配置上限 |
 | `allow_private_webhooks` | `false` | 允许推送到回环 / 私网地址（仅测试） |
 
@@ -102,12 +105,52 @@ end.
 | 返回 | 效果 |
 |---|---|
 | `{ok, Content}` | Content（文本 / Part / Part 列表 / Artifact）作为产物，置 `COMPLETED` |
+| `{message, Content}` | 只回一条 Message，不建任务（见下文） |
 | `{input_required, Q}` / `{auth_required, X}` | 置中断态，Q / X 写进状态消息 |
 | `{rejected, R}` / `{error, R}` | 置 `REJECTED` / `FAILED` |
 | `ok` | 执行器自己管状态 |
 
 执行器在独立进程里跑：崩溃 → `FAILED`；`CancelTask` 会杀掉它。
 任务处于 `WORKING`（执行器还在跑）时再发消息返回 UnsupportedOperation。
+
+### 只回 Message
+
+```erlang
+executor => fun(#{message := Msg}) ->
+    case beamai_a2a_convert:message_text(Msg) of
+        <<"ping">> -> {message, <<"pong">>};          %% 简单问答：客户端拿到 {"message": ...}
+        _ -> {ok, do_long_work()}                       %% 其余开任务
+    end
+end
+```
+
+新任务在阻塞 / 流式下先以"临时任务"起跑：不登记、不入库、不对外发事件。执行器一旦发了
+带消息的状态、产物、中断态或终态，任务就正式提交（之后 `{message, M}` 只是以 M 完成任务）；
+没有就直接返回 `{message, ...}` 时，客户端得到一条 Message，服务端不留记录。
+`returnImmediately`、请求带推送配置、续接已有任务时任务一开始就已提交。
+阻塞等待超时会提交临时任务并返回它。
+
+### 存储
+
+任务与推送配置都经 `beamai_a2a_store` 读写；任务进程只是运行载体，每次变化整条写穿存储。
+终态 / 空闲的任务进程会退休，之后的查询直接读存储，续接 / 取消 / 订阅时按记录重建进程；
+记录停在 SUBMITTED / WORKING 而进程已不在（例如节点重启）时，重建会把它置为 FAILED。
+
+```erlang
+%% 缺省：内存（ETS，随 server 退出消失），可设终态记录保留期与上限
+store => {beamai_a2a_store_memory, #{ttl => 86400000, max_tasks => 10000}}
+
+%% 自定义持久化：实现 beamai_a2a_store behaviour
+-module(my_pg_store).
+-behaviour(beamai_a2a_store).
+-export([init/1, put_task/2, get_task/2, list_tasks/2, delete_task/2,
+         put_push_config/3, get_push_config/3, list_push_configs/2, delete_push_config/3]).
+%% put_task 收到的记录可用 beamai_a2a_store:record_to_json/1 转成纯 JSON 存储
+```
+
+`list_tasks/2` 的查询条件（owner / tenant / contextId / state / since / offset / limit）
+直接交给实现，SQL 类存储可映射成 WHERE / ORDER BY / LIMIT。详见
+[designs/a2a_v1_store_message.md](../../designs/a2a_v1_store_message.md)。
 
 ### 认证与限流
 
@@ -174,7 +217,8 @@ beamai_a2a_client:get_extended_agent_card(C).
 | `beamai_a2a_handler` | 11 个操作（绑定无关，在调用者进程里执行） |
 | `beamai_a2a_task` | 任务进程：状态机、历史、产物分块、订阅事件、执行器生命周期 |
 | `beamai_a2a_executor` | 执行器契约与缺省 beamai_agent 执行器 |
-| `beamai_a2a_push` | 推送配置与投递 |
+| `beamai_a2a_store` / `beamai_a2a_store_memory` | 存储接口与内存实现 |
+| `beamai_a2a_push` | 推送投递（配置在存储里） |
 | `beamai_a2a_http_handler` | HTTP 层（框架无关）：版本 / 扩展 / 认证 / 限流 / 绑定分派 / SSE |
 | `beamai_a2a_rest` | HTTP+JSON 路由 |
 | `beamai_a2a_cowboy_handler` | Cowboy 适配器 |
@@ -186,7 +230,8 @@ beamai_a2a_client:get_extended_agent_card(C).
 | `beamai_a2a_client` | 客户端 |
 | `beamai_a2a_middleware` / `beamai_a2a_auth` / `beamai_a2a_rate_limit` | 认证与限流 |
 
-设计说明见 [designs/a2a_v1.md](../../designs/a2a_v1.md)。
+设计说明见 [designs/a2a_v1.md](../../designs/a2a_v1.md) 与
+[designs/a2a_v1_store_message.md](../../designs/a2a_v1_store_message.md)。
 
 ## 从旧版本迁移
 

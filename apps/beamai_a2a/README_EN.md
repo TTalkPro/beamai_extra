@@ -19,10 +19,12 @@ An Erlang implementation of the [Agent2Agent (A2A) protocol](https://a2a-protoco
   JWS signatures (JCS canonicalization; ES256 / RS256 / EdDSA)
 - `A2A-Version` negotiation, `A2A-Extensions` and required extensions, multi-tenant `tenant`
 - Caller isolation: tasks are scoped to the authenticated principal + tenant
+- Pluggable storage (`beamai_a2a_store`) for tasks and push configs; in-memory by default
+- Executors may answer with a single Message (no task) or run a full task
 - Error codes -32001…-32009 with `google.rpc.ErrorInfo`; REST errors use `google.rpc.Status`
 - API key auth and rate limiting (`beamai_a2a_auth` / `beamai_a2a_rate_limit`)
 
-Not included: gRPC binding, 0.3 wire compatibility, task persistence.
+1.0 only (a missing `A2A-Version` header means 1.0). Not included: gRPC binding, 0.3 wire compatibility.
 
 ## Server
 
@@ -51,9 +53,10 @@ Without Cowboy, use the framework-neutral `beamai_a2a_http_handler:handle/2`, or
 operation layer in-process with `beamai_a2a_handler:call/3`.
 
 Server options: `card`, `extended_card`, `executor`, `agent_config`, `streaming`,
-`push_notifications`, `supported_versions` (default `[<<"1.0">>]`), `default_version`
-(default `undefined` = a missing header means 0.3 per spec, which is rejected),
-`blocking_timeout` (60 s), `task_retention` (`infinity`), `max_push_configs` (10),
+`push_notifications`, `store` (default `{beamai_a2a_store_memory, #{}}`),
+`supported_versions` (default `[<<"1.0">>]`), `blocking_timeout` (60 s),
+`task_retention` (60 s in memory after a terminal state; the record stays in the store),
+`task_idle_timeout` (5 min for interrupted tasks nobody watches), `max_push_configs` (10),
 `allow_private_webhooks` (`false`).
 
 ### Executors
@@ -66,11 +69,28 @@ Server options: `card`, `extended_card`, `executor`, `agent_config`, `streaming`
 | Result | Effect |
 |---|---|
 | `{ok, Content}` | Content becomes an artifact; task `COMPLETED` |
+| `{message, Content}` | reply with a single Message; no task is kept (see below) |
 | `{input_required, Q}` / `{auth_required, X}` | interrupted state with a status message |
 | `{rejected, R}` / `{error, R}` | `REJECTED` / `FAILED` |
 | `ok` | the executor manages the state itself |
 
 Executors run in their own process: a crash fails the task; `CancelTask` kills it.
+
+**Message-only replies.** For blocking and streaming sends a new task starts *provisional*:
+not registered, not stored, no events. The first externally visible action (a status with a
+message, an interrupted or terminal state, an artifact, a blocking timeout) commits it. If the
+executor returns `{message, M}` before that, the client receives `{"message": M}` and nothing
+is stored. With `returnImmediately`, a push config in the request, or when continuing an
+existing task, the task is committed from the start and `{message, M}` completes it.
+
+### Storage
+
+Tasks and push configs go through the `beamai_a2a_store` behaviour (`init/1`, `put_task/2`,
+`get_task/2`, `list_tasks/2`, `delete_task/2`, and four push-config callbacks). Task processes
+write through on every change; idle or finished processes retire and are rebuilt from the
+record when needed. A record stuck in SUBMITTED / WORKING without a process (e.g. after a
+restart) is marked FAILED on rebuild. `beamai_a2a_store_memory` accepts `ttl` and `max_tasks`.
+See [designs/a2a_v1_store_message.md](../../designs/a2a_v1_store_message.md).
 
 ### Card signing
 

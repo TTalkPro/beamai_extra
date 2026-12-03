@@ -35,6 +35,8 @@
         beamai_a2a_server,       %% 注册表
         beamai_a2a_handler,      %% 11 个操作（绑定无关）
         beamai_a2a_task,         %% 任务进程
+        beamai_a2a_store,        %% 存储接口
+        beamai_a2a_store_memory, %% 内存存储（缺省）
         beamai_a2a_executor,     %% 执行器契约
         beamai_a2a_push,         %% 推送通知
         beamai_a2a_middleware,   %% 认证与限流

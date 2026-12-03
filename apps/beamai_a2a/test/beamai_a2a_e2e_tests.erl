@@ -74,6 +74,7 @@ executor(#{message := Msg} = Ctx) ->
             ok = beamai_a2a_task:add_artifact(T, <<"slow result">>),
             {ok, <<"final">>};
         <<"ext">> -> {ok, iolist_to_binary(lists:join(<<",">>, maps:get(extensions, Ctx)))};
+        <<"msg">> -> {message, <<"just a message">>};
         Text -> {ok, <<"echo: ", Text/binary>>}
     end.
 
@@ -192,6 +193,14 @@ client_cases() -> [
         [A] = maps:get(<<"artifacts">>, T),
         ?assertEqual([#{<<"text">> => <<"urn:e2e:opt">>}], maps:get(<<"parts">>, A))
     end},
+    {"只回 Message：阻塞与流式都拿到 message", fun(C) ->
+        {ok, #{<<"message">> := M}} = beamai_a2a_client:send_message(C, msg(<<"msg">>)),
+        ?assertEqual(<<"just a message">>, beamai_a2a_convert:message_text(M)),
+        Self = self(),
+        {ok, #{<<"message">> := _}} = beamai_a2a_client:send_streaming_message(
+            C, msg(<<"msg">>), fun(Ev) -> Self ! {ev, Ev} end),
+        ?assertMatch([#{<<"message">> := _}], collect_events())
+    end},
     {"参数错误映射为 InvalidParams", fun(C) ->
         ?assertMatch({error, {a2a_error, invalid_params, _, _}},
                      beamai_a2a_client:call(C, send_message,
@@ -213,15 +222,16 @@ raw_cases() -> [
         ?assertNotEqual(undefined, ETag),
         {304, _, <<>>} = http(get, Url, [{"if-none-match", ETag}], <<>>)
     end},
-    {"缺 A2A-Version 按 0.3 处理 → VersionNotSupported", fun(#{base := Base}) ->
+    {"版本：缺头按 1.0；明确写别的版本 → VersionNotSupported", fun(#{base := Base}) ->
         Req = rpc_body(<<"GetTask">>, #{<<"id">> => <<"x">>}),
-        {200, _, B} = http(post, <<Base/binary, "/a2a">>, [], Req),
+        {200, _, B0} = http(post, <<Base/binary, "/a2a">>, [], Req),
+        ?assertMatch(#{<<"error">> := #{<<"code">> := -32001}}, json:decode(B0)),
+        {200, _, B} = http(post, <<Base/binary, "/a2a">>, [{"a2a-version", "0.3"}], Req),
         #{<<"error">> := E} = json:decode(B),
         ?assertEqual(-32009, maps:get(<<"code">>, E)),
-        {400, _, RB} = http(get, <<Base/binary, "/a2a/rest/tasks/x">>, [], <<>>),
+        {400, _, RB} = http(get, <<Base/binary, "/a2a/rest/tasks/x?A2A-Version=0.3">>, [], <<>>),
         ?assertMatch(#{<<"error">> := #{<<"status">> := <<"FAILED_PRECONDITION">>}}, json:decode(RB)),
-        %% 查询参数形式也认
-        {404, _, _} = http(get, <<Base/binary, "/a2a/rest/tasks/x?A2A-Version=1.0">>, [], <<>>)
+        {404, _, _} = http(get, <<Base/binary, "/a2a/rest/tasks/x">>, [], <<>>)
     end},
     {"JSON-RPC：解析错误 / 未知方法 / 批量", fun(#{base := Base}) ->
         V = [{"a2a-version", "1.0"}],

@@ -298,15 +298,19 @@ preflight(Req, Opts) ->
             {error, Err, #{}}
     end.
 
+%% 只实现 1.0：缺头或空值按 1.0 处理，明确写了不支持的版本才拒绝
 negotiate_version(Req, Config) ->
     Requested = case header(Req, <<"a2a-version">>) of
         undefined -> query(Req, <<"A2A-Version">>);
         V -> V
     end,
     Version = case Requested of
-        undefined -> default_version(Config);
-        <<>> -> default_version(Config);
-        V1 -> string:trim(V1)
+        undefined -> beamai_a2a_types:protocol_version();
+        V1 ->
+            case string:trim(V1) of
+                <<>> -> beamai_a2a_types:protocol_version();
+                Trimmed -> Trimmed
+            end
     end,
     Supported = maps:get(supported_versions, Config),
     case lists:member(Version, Supported) of
@@ -317,13 +321,6 @@ negotiate_version(Req, Config) ->
                                           <<"A2A protocol version ", Version/binary, " is not supported">>,
                                           #{requestedVersion => Version,
                                             supportedVersions => Supported})}
-    end.
-
-%% 规范 §3.6.2：缺省或空值按 0.3 处理；宿主可用 default_version 放宽
-default_version(Config) ->
-    case maps:get(default_version, Config) of
-        undefined -> <<"0.3">>;
-        V -> V
     end.
 
 negotiate_extensions(Req, Config) ->

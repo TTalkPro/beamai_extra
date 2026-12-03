@@ -19,6 +19,8 @@
 %%% | 返回 | 效果 |
 %%% |---|---|
 %%% | `{ok, Content}' | Content（文本 / Part / Part 列表 / Artifact）作为产物，置 COMPLETED |
+%%% | `{message, Content}' | 只回一条 Message（文本 / Part / Part 列表 / Message）；
+%%%   新任务尚未对外可见时不建任务，否则以该消息置 COMPLETED |
 %%% | `{input_required, Q}' | 置 INPUT_REQUIRED，Q 进状态消息 |
 %%% | `{auth_required, X}' | 置 AUTH_REQUIRED |
 %%% | `{rejected, R}' | 置 REJECTED |
@@ -26,6 +28,14 @@
 %%% | `ok' / 其他 | 执行器自己管状态，这里不动 |
 %%%
 %%% 执行器在独立进程里跑；崩溃时任务置 FAILED，取消任务时进程被杀。
+%%%
+%%% == 只回 Message ==
+%%%
+%%% 阻塞 / 流式发送的新任务以"临时任务"起跑（见 {@link beamai_a2a_task}）：
+%%% 执行器调用 `working/1' 这类不带消息的进度不会让任务对外可见；只要它没有发
+%%% 带消息的状态、产物、中断态或终态，返回 `{message, ...}' 时客户端拿到的就是
+%%% 一条 Message，服务端不留任务记录。`returnImmediately'、请求里带推送配置、
+%%% 续接已有任务时任务一开始就已提交，`{message, ...}' 退化为带消息的 COMPLETED。
 %%% @end
 %%%-------------------------------------------------------------------
 -module(beamai_a2a_executor).
@@ -73,11 +83,15 @@ invoke({Module, Arg}, Ctx) when is_atom(Module) ->
     Module:execute(Ctx, Arg).
 
 apply_result(Task, {ok, Content}) -> beamai_a2a_task:complete(Task, Content);
+apply_result(Task, {message, Content}) -> beamai_a2a_task:reply_message(Task, to_message(Content));
 apply_result(Task, {input_required, Q}) -> beamai_a2a_task:request_input(Task, Q);
 apply_result(Task, {auth_required, X}) -> beamai_a2a_task:request_auth(Task, X);
 apply_result(Task, {rejected, R}) -> beamai_a2a_task:reject(Task, R);
 apply_result(Task, {error, R}) -> beamai_a2a_task:fail(Task, R);
 apply_result(_Task, _Other) -> ok.
+
+to_message(#{<<"parts">> := _} = Msg) -> Msg;
+to_message(Content) -> beamai_a2a_convert:new_message(agent, beamai_a2a_convert:to_parts(Content)).
 
 agent_execute(Ctx, AgentConfig) ->
     Input = beamai_a2a_convert:message_text(maps:get(message, Ctx, undefined)),

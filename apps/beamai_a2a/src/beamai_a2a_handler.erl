@@ -12,6 +12,17 @@
 %%% - `{stream, Stream}'：SendStreamingMessage / SubscribeToTask；
 %%% - `{error, beamai_a2a_errors:error()}'。
 %%%
+%%% 读操作（GetTask / ListTasks / 推送配置读）走存储；推进操作（续接、取消、
+%%% 订阅）需要任务进程，进程已退休的按存储记录重建。
+%%%
+%%% == SendMessage 的三种结局 ==
+%%%
+%%% 新任务在阻塞 / 流式下以临时任务起跑（见 {@link beamai_a2a_task}）：
+%%% - 执行器只回 Message → 结果是 `{"message": ...}'（流式：单个 message 事件后关流），
+%%%   不留任务；
+%%% - 任务被提交（执行器发了对外可见的事件，或阻塞等待超时）→ 结果是 `{"task": ...}'；
+%%% - `returnImmediately'、带推送配置、续接已有任务 → 任务一开始就已提交。
+%%%
 %%% 请求上下文 ReqCtx（由 HTTP 层填）：
 %%% ```
 %%% #{owner => binary(),            %% 认证主体（缺省 anonymous）
@@ -48,7 +59,8 @@
     mode := send | subscribe,
     queue := [map()],
     closing := boolean(),
-    monitor := reference()
+    monitor := reference(),
+    history_length := non_neg_integer() | undefined
 }.
 
 -type result() :: {ok, map()} | {stream, stream()} | {error, beamai_a2a_errors:error()}.
@@ -91,8 +103,13 @@ stream_next(#{queue := [E | Q]} = S, _Timeout) ->
 stream_next(#{closing := true} = S, _Timeout) ->
     stream_close(S),
     done;
-stream_next(#{task_id := Id, mode := Mode, monitor := Ref} = S, Timeout) ->
+stream_next(#{task_id := Id, mode := Mode, monitor := Ref, history_length := HL} = S, Timeout) ->
     receive
+        {a2a_task_event, Id, task, Snap, _State} ->
+            Task = beamai_a2a_convert:encode_task(Snap, #{history_length => HL}),
+            {event, beamai_a2a_convert:stream_response(task, Task), S};
+        {a2a_task_event, Id, message, Msg, _State} ->
+            {event, beamai_a2a_convert:stream_response(message, Msg), S#{closing := true}};
         {a2a_task_event, Id, Kind, Event, State} ->
             Closing = Kind =:= status_update andalso ends_stream(Mode, State),
             {event, beamai_a2a_convert:stream_response(Kind, Event), S#{closing := Closing}};
@@ -144,16 +161,21 @@ send_message(Params, #{server := Server, config := Config} = Ctx, Mode) ->
     check_content_types(Req, Config),
     Msg = maps:get(message, Req),
     Scope = scope(Ctx, maps:get(tenant, Req)),
+    PushCfg = maps:get(push_config, Req),
+    PushCfg =/= undefined andalso require_capability(push_notifications, Ctx),
+    Waiting = Mode =:= streaming orelse not maps:get(return_immediately, Req),
+    %% 只有等待方在场、且不需要立刻有任务 ID 时，新任务才以临时身份起跑
+    Provisional = Waiting andalso PushCfg =:= undefined,
     {TaskPid, TaskId, ContextId, History} =
         case maps:get(<<"taskId">>, Msg, undefined) of
-            undefined -> new_task(Server, Msg, Req, Scope);
+            undefined -> new_task(Server, Msg, Req, Scope, Provisional);
             Tid -> continue_task(Server, Tid, Msg, Scope)
         end,
-    case maps:get(push_config, Req) of
+    IsProvisional = Provisional andalso maps:get(<<"taskId">>, Msg, undefined) =:= undefined,
+    case PushCfg of
         undefined -> ok;
-        PushCfg -> do_create_push(TaskId, PushCfg, Ctx)
+        _ -> do_create_push(TaskId, TaskPid, PushCfg, Ctx)
     end,
-    Waiting = Mode =:= streaming orelse not maps:get(return_immediately, Req),
     Snapshot = case Waiting of
         true -> subscribe(TaskPid);
         false -> undefined
@@ -182,18 +204,25 @@ send_message(Params, #{server := Server, config := Config} = Ctx, Mode) ->
     HistLen = maps:get(history_length, Req),
     case Mode of
         streaming ->
-            First = beamai_a2a_convert:stream_response(
-                      task, beamai_a2a_convert:encode_task(Snapshot, #{history_length => HistLen})),
-            {stream, new_stream(TaskPid, TaskId, send, [First])};
+            %% 临时任务的首个事件要等提交（task）或作答（message）；已提交的先发快照
+            Queue = case IsProvisional of
+                true -> [];
+                false -> [beamai_a2a_convert:stream_response(
+                            task, beamai_a2a_convert:encode_task(Snapshot, #{history_length => HistLen}))]
+            end,
+            {stream, new_stream(TaskPid, TaskId, send, Queue, HistLen)};
         blocking when Waiting ->
-            Timeout = maps:get(blocking_timeout, Config),
-            wait_settled(TaskPid, TaskId, Timeout),
-            task_result(TaskPid, HistLen);
+            case wait_settled(TaskPid, TaskId, maps:get(blocking_timeout, Config)) of
+                {message, Reply} ->
+                    {ok, beamai_a2a_convert:send_message_response(message, Reply)};
+                settled ->
+                    task_result(TaskPid, TaskId, HistLen, Config)
+            end;
         blocking ->
-            task_result(TaskPid, HistLen)
+            task_result(TaskPid, TaskId, HistLen, Config)
     end.
 
-new_task(Server, Msg, Req, Scope) ->
+new_task(Server, Msg, Req, Scope, Provisional) ->
     ContextId = case maps:get(<<"contextId">>, Msg, undefined) of
         undefined -> beamai_id:gen_id(<<"ctx">>);
         C -> C
@@ -203,9 +232,11 @@ new_task(Server, Msg, Req, Scope) ->
         owner => maps:get(owner, Scope),
         tenant => maps:get(tenant, Scope),
         metadata => maps:get(metadata, Req),
-        message => Msg
+        message => Msg,
+        provisional => Provisional,
+        waiter => self()
     },
-    case beamai_a2a_server:create_task(Server, Opts) of
+    case beamai_a2a_server:new_task(Server, Opts) of
         {ok, TaskId, Pid} ->
             {Pid, TaskId, ContextId, [Msg#{<<"taskId">> => TaskId, <<"contextId">> => ContextId}]};
         {error, Reason} ->
@@ -214,7 +245,11 @@ new_task(Server, Msg, Req, Scope) ->
     end.
 
 continue_task(Server, TaskId, Msg, Scope) ->
-    Pid = lookup(Server, TaskId, Scope),
+    Pid = case beamai_a2a_server:activate(Server, TaskId, Scope) of
+        {ok, P} -> P;
+        {terminal, #{state := TermState}} -> throw(terminal_error(TaskId, TermState));
+        {error, not_found} -> throw(task_not_found(TaskId))
+    end,
     Snap = snapshot(Pid, TaskId),
     #{context_id := Ctx, state := State} = Snap,
     case maps:get(<<"contextId">>, Msg, Ctx) of
@@ -222,17 +257,17 @@ continue_task(Server, TaskId, Msg, Scope) ->
         _ -> throw(beamai_a2a_errors:new(invalid_params,
                                          <<"message.contextId does not match the task's contextId">>))
     end,
-    beamai_a2a_types:is_terminal_state(State) andalso
-        throw(beamai_a2a_errors:new(unsupported_operation,
-                                    <<"task is in a terminal state">>,
-                                    #{taskId => TaskId,
-                                      state => beamai_a2a_types:task_state_to_binary(State)})),
+    beamai_a2a_types:is_terminal_state(State) andalso throw(terminal_error(TaskId, State)),
     case beamai_a2a_task:add_message(Pid, Msg) of
         ok -> ok;
         {error, _} -> throw(task_not_found(TaskId))
     end,
     Stamped = Msg#{<<"taskId">> => TaskId, <<"contextId">> => Ctx},
     {Pid, TaskId, Ctx, maps:get(history, Snap) ++ [Stamped]}.
+
+terminal_error(TaskId, State) ->
+    beamai_a2a_errors:new(unsupported_operation, <<"task is in a terminal state">>,
+                          #{taskId => TaskId, state => beamai_a2a_types:task_state_to_binary(State)}).
 
 check_content_types(Req, Config) ->
     OutModes = maps:get(output_modes, Config),
@@ -249,8 +284,7 @@ check_content_types(Req, Config) ->
     end,
     InModes = maps:get(input_modes, Config),
     Parts = maps:get(<<"parts">>, maps:get(message, Req)),
-    Bad = [MT || #{<<"mediaType">> := MT} <- Parts,
-                 not media_type_accepted(MT, InModes)],
+    Bad = [MT || #{<<"mediaType">> := MT} <- Parts, not media_type_accepted(MT, InModes)],
     case Bad of
         [] -> ok;
         [MT | _] ->
@@ -266,39 +300,54 @@ media_type_accepted(MT, Modes) ->
             _ -> false
         end.
 
+%% 等到终态 / 中断态 / 只回 Message；超时则把临时任务提交，返回当时的任务
 wait_settled(Pid, TaskId, Timeout) ->
     Ref = erlang:monitor(process, Pid),
     Deadline = erlang:monotonic_time(millisecond) + Timeout,
-    wait_loop(TaskId, Ref, Deadline),
+    Result = wait_loop(TaskId, Ref, Deadline),
     erlang:demonitor(Ref, [flush]),
+    case Result of
+        timeout -> _ = beamai_a2a_task:commit(Pid);
+        _ -> ok
+    end,
     beamai_a2a_task:unsubscribe(Pid),
-    flush_events(TaskId).
+    flush_events(TaskId),
+    case Result of
+        {message, _} = M -> M;
+        _ -> settled
+    end.
 
 wait_loop(TaskId, Ref, Deadline) ->
     Left = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
+        {a2a_task_event, TaskId, message, Msg, _} ->
+            {message, Msg};
         {a2a_task_event, TaskId, status_update, _Ev, State} ->
             case beamai_a2a_types:is_terminal_state(State) orelse
                  beamai_a2a_types:is_interrupted_state(State) of
-                true -> ok;
+                true -> settled;
                 false -> wait_loop(TaskId, Ref, Deadline)
             end;
         {a2a_task_event, TaskId, _, _, _} ->
             wait_loop(TaskId, Ref, Deadline);
         {'DOWN', Ref, process, _, _} ->
-            ok
+            settled
     after Left ->
-        ok
+        timeout
     end.
 
-task_result(Pid, HistLen) ->
-    case beamai_a2a_task:get(Pid) of
-        {ok, Snap} ->
-            Task = beamai_a2a_convert:encode_task(Snap, #{history_length => HistLen}),
-            {ok, beamai_a2a_convert:send_message_response(task, Task)};
+task_result(Pid, TaskId, HistLen, Config) ->
+    Snap = case beamai_a2a_task:get(Pid) of
+        {ok, S} -> S;
         {error, _} ->
-            throw(beamai_a2a_errors:new(internal_error, <<"task disappeared">>))
-    end.
+            %% 进程刚退休：退回存储里的记录
+            case beamai_a2a_store:get_task(maps:get(store, Config), TaskId) of
+                {ok, Rec} -> Rec;
+                {error, _} -> throw(beamai_a2a_errors:new(internal_error, <<"task disappeared">>))
+            end
+    end,
+    Task = beamai_a2a_convert:encode_task(Snap, #{history_length => HistLen}),
+    {ok, beamai_a2a_convert:send_message_response(task, Task)}.
 
 %%====================================================================
 %% GetTask / ListTasks / CancelTask / SubscribeToTask
@@ -307,10 +356,31 @@ task_result(Pid, HistLen) ->
 get_task(P, #{server := Server} = Ctx) ->
     TaskId = req_string(P, <<"id">>),
     HistLen = opt_nonneg_int(P, <<"historyLength">>),
-    Pid = lookup(Server, TaskId, scope(Ctx, tenant(P))),
-    {ok, beamai_a2a_convert:encode_task(snapshot(Pid, TaskId), #{history_length => HistLen})}.
+    Rec = case beamai_a2a_server:lookup(Server, TaskId, scope(Ctx, tenant(P))) of
+        {live, Pid} ->
+            case beamai_a2a_task:get(Pid) of
+                {ok, Snap} -> Snap;
+                {error, _} -> stored(Server, TaskId, Ctx, P)
+            end;
+        {stored, #{state := S} = R} when S =:= submitted; S =:= working ->
+            %% 执行器已随旧进程丢失：重建一次，让它落到 FAILED
+            case beamai_a2a_server:activate(Server, TaskId, scope(Ctx, tenant(P))) of
+                {ok, Pid} -> snapshot(Pid, TaskId);
+                _ -> R
+            end;
+        {stored, R} -> R;
+        {error, not_found} -> throw(task_not_found(TaskId))
+    end,
+    {ok, beamai_a2a_convert:encode_task(Rec, #{history_length => HistLen})}.
 
-list_tasks(P, #{server := Server} = Ctx) ->
+stored(Server, TaskId, Ctx, P) ->
+    case beamai_a2a_server:lookup(Server, TaskId, scope(Ctx, tenant(P))) of
+        {stored, R} -> R;
+        {live, Pid} -> snapshot(Pid, TaskId);
+        {error, not_found} -> throw(task_not_found(TaskId))
+    end.
+
+list_tasks(P, #{config := Config} = Ctx) ->
     PageSize = case opt_int(P, <<"pageSize">>) of
         undefined -> ?DEFAULT_PAGE_SIZE;
         N when N >= 1, N =< ?MAX_PAGE_SIZE -> N;
@@ -349,126 +419,162 @@ list_tasks(P, #{server := Server} = Ctx) ->
         {ok, O} -> O;
         error -> throw(beamai_a2a_errors:new(invalid_params, <<"invalid pageToken">>))
     end,
-    Snaps = [Snap || {_Id, Pid} <- beamai_a2a_server:list(Server, scope(Ctx, tenant(P))),
-                     {ok, Snap} <- [beamai_a2a_task:get(Pid)],
-                     matches(Snap, CtxFilter, StatusFilter, After)],
-    Sorted = lists:sort(fun(A, B) ->
-        {maps:get(status_timestamp, A), maps:get(id, A)} >=
-            {maps:get(status_timestamp, B), maps:get(id, B)}
-    end, Snaps),
-    Total = length(Sorted),
-    Page = lists:sublist(Sorted, Offset + 1, PageSize),
+    #{owner := Owner, tenant := Tenant} = scope(Ctx, tenant(P)),
+    Query = #{owner => Owner, tenant => Tenant, context_id => CtxFilter, state => StatusFilter,
+              since => After, offset => Offset, limit => PageSize},
+    {ok, Page, Total} = beamai_a2a_store:list_tasks(maps:get(store, Config), Query),
     Next = case Offset + PageSize < Total of
         true -> encode_page_token(Offset + PageSize);
         false -> <<>>
     end,
     Opts = #{history_length => HistLen, include_artifacts => IncludeArtifacts},
     {ok, #{
-        <<"tasks">> => [beamai_a2a_convert:encode_task(S, Opts) || S <- Page],
+        <<"tasks">> => [beamai_a2a_convert:encode_task(R, Opts) || R <- Page],
         <<"nextPageToken">> => Next,
         <<"pageSize">> => PageSize,
         <<"totalSize">> => Total
     }}.
 
-matches(Snap, CtxFilter, StatusFilter, After) ->
-    (CtxFilter =:= any orelse maps:get(context_id, Snap) =:= CtxFilter) andalso
-    (StatusFilter =:= any orelse maps:get(state, Snap) =:= StatusFilter) andalso
-    (After =:= undefined orelse maps:get(status_timestamp, Snap) >= After).
-
 cancel_task(P, #{server := Server} = Ctx) ->
     TaskId = req_string(P, <<"id">>),
-    Pid = lookup(Server, TaskId, scope(Ctx, tenant(P))),
-    case beamai_a2a_task:cancel(Pid) of
-        ok ->
-            {ok, beamai_a2a_convert:encode_task(snapshot(Pid, TaskId))};
-        {error, not_cancelable} ->
-            #{state := State} = snapshot(Pid, TaskId),
-            throw(beamai_a2a_errors:new(task_not_cancelable, <<"task cannot be canceled">>,
-                                        #{taskId => TaskId,
-                                          state => beamai_a2a_types:task_state_to_binary(State)}));
-        {error, task_not_found} ->
+    case beamai_a2a_server:activate(Server, TaskId, scope(Ctx, tenant(P))) of
+        {ok, Pid} ->
+            case beamai_a2a_task:cancel(Pid) of
+                ok ->
+                    {ok, beamai_a2a_convert:encode_task(snapshot(Pid, TaskId))};
+                {error, not_cancelable} ->
+                    #{state := State} = snapshot(Pid, TaskId),
+                    throw(not_cancelable(TaskId, State));
+                {error, task_not_found} ->
+                    throw(task_not_found(TaskId))
+            end;
+        {terminal, #{state := State}} ->
+            throw(not_cancelable(TaskId, State));
+        {error, not_found} ->
             throw(task_not_found(TaskId))
     end.
 
+not_cancelable(TaskId, State) ->
+    beamai_a2a_errors:new(task_not_cancelable, <<"task cannot be canceled">>,
+                          #{taskId => TaskId, state => beamai_a2a_types:task_state_to_binary(State)}).
+
 subscribe_to_task(P, #{server := Server} = Ctx) ->
     TaskId = req_string(P, <<"id">>),
-    Pid = lookup(Server, TaskId, scope(Ctx, tenant(P))),
+    NoTerminal = fun() ->
+        throw(beamai_a2a_errors:new(unsupported_operation,
+                                    <<"cannot subscribe to a task in a terminal state">>,
+                                    #{taskId => TaskId}))
+    end,
+    Pid = case beamai_a2a_server:activate(Server, TaskId, scope(Ctx, tenant(P))) of
+        {ok, Pd} -> Pd;
+        {terminal, _} -> NoTerminal();
+        {error, not_found} -> throw(task_not_found(TaskId))
+    end,
     Snap = subscribe(Pid),
     case beamai_a2a_types:is_terminal_state(maps:get(state, Snap)) of
         true ->
             beamai_a2a_task:unsubscribe(Pid),
             flush_events(TaskId),
-            throw(beamai_a2a_errors:new(unsupported_operation,
-                                        <<"cannot subscribe to a task in a terminal state">>,
-                                        #{taskId => TaskId}));
+            NoTerminal();
         false ->
             First = beamai_a2a_convert:stream_response(task, beamai_a2a_convert:encode_task(Snap)),
-            {stream, new_stream(Pid, TaskId, subscribe, [First])}
+            {stream, new_stream(Pid, TaskId, subscribe, [First], undefined)}
     end.
 
 %%====================================================================
-%% 推送配置
+%% 推送配置（存在任务存储里）
 %%====================================================================
 
 create_push_config(P, #{server := Server} = Ctx) ->
     require_capability(push_notifications, Ctx),
     TaskId = req_string(P, <<"taskId">>),
-    _ = lookup(Server, TaskId, scope(Ctx, tenant(P))),
+    _ = lookup_any(Server, TaskId, Ctx, P),
     Cfg = case beamai_a2a_convert:decode_push_config(P) of
         {ok, C} -> C;
         {error, {invalid_params, D}} -> throw(beamai_a2a_errors:new(invalid_params, D))
     end,
-    {ok, beamai_a2a_convert:encode_push_config(do_create_push(TaskId, Cfg, Ctx))}.
+    Live = case beamai_a2a_server:live_pid(Server, TaskId) of
+        {ok, Pid} -> Pid;
+        error -> undefined
+    end,
+    {ok, beamai_a2a_convert:encode_push_config(do_create_push(TaskId, Live, Cfg, Ctx))}.
 
-do_create_push(TaskId, Cfg, #{config := Config} = Ctx) ->
-    require_capability(push_notifications, Ctx),
-    Opts = #{max_configs => maps:get(max_push_configs, Config),
-             allow_private => maps:get(allow_private_webhooks, Config)},
-    case beamai_a2a_push:create(TaskId, Cfg, Opts) of
-        {ok, Created} ->
-            Created;
+do_create_push(TaskId, LivePid, Cfg0, #{config := Config}) ->
+    Store = maps:get(store, Config),
+    case beamai_a2a_push:check_url(maps:get(<<"url">>, Cfg0), maps:get(allow_private_webhooks, Config)) of
+        ok -> ok;
         {error, {invalid_webhook_url, Why}} ->
-            throw(beamai_a2a_errors:new(invalid_params, <<"invalid webhook url: ", Why/binary>>));
-        {error, too_many_configs} ->
-            throw(beamai_a2a_errors:new(invalid_params,
-                                        <<"too many push notification configs for this task">>));
+            throw(beamai_a2a_errors:new(invalid_params, <<"invalid webhook url: ", Why/binary>>))
+    end,
+    Id = case maps:get(<<"id">>, Cfg0, undefined) of
+        undefined -> beamai_id:gen_id(<<"push">>);
+        Given -> Given
+    end,
+    {ok, Existing} = beamai_a2a_store:list_push_configs(Store, TaskId),
+    Replacing = lists:any(fun(#{<<"id">> := I}) -> I =:= Id end, Existing),
+    (Replacing orelse length(Existing) < maps:get(max_push_configs, Config)) orelse
+        throw(beamai_a2a_errors:new(invalid_params,
+                                    <<"too many push notification configs for this task">>)),
+    Cfg = (maps:remove(<<"tenant">>, Cfg0))#{<<"id">> => Id, <<"taskId">> => TaskId},
+    case beamai_a2a_store:put_push_config(Store, TaskId, Cfg) of
+        ok -> ok;
         {error, Reason} ->
             throw(beamai_a2a_errors:new(internal_error, <<"failed to store push config">>,
                                         #{reason => Reason}))
-    end.
+    end,
+    is_pid(LivePid) andalso beamai_a2a_task:refresh_push_configs(LivePid),
+    Cfg.
 
-get_push_config(P, #{server := Server} = Ctx) ->
+get_push_config(P, #{server := Server, config := Config} = Ctx) ->
     require_capability(push_notifications, Ctx),
     TaskId = req_string(P, <<"taskId">>),
     Id = req_string(P, <<"id">>),
-    _ = lookup(Server, TaskId, scope(Ctx, tenant(P))),
-    case beamai_a2a_push:get(TaskId, Id) of
+    _ = lookup_any(Server, TaskId, Ctx, P),
+    case beamai_a2a_store:get_push_config(maps:get(store, Config), TaskId, Id) of
         {ok, Cfg} -> {ok, beamai_a2a_convert:encode_push_config(Cfg)};
         {error, not_found} ->
             throw(beamai_a2a_errors:new(task_not_found, <<"push notification config not found">>,
                                         #{taskId => TaskId, id => Id}))
     end.
 
-list_push_configs(P, #{server := Server} = Ctx) ->
+list_push_configs(P, #{server := Server, config := Config} = Ctx) ->
     require_capability(push_notifications, Ctx),
     TaskId = req_string(P, <<"taskId">>),
-    _ = lookup(Server, TaskId, scope(Ctx, tenant(P))),
-    case beamai_a2a_push:list(TaskId, opt_int(P, <<"pageSize">>),
-                              maps:get(<<"pageToken">>, P, undefined)) of
-        {ok, Cfgs, Next} ->
-            {ok, #{<<"configs">> => [beamai_a2a_convert:encode_push_config(C) || C <- Cfgs],
-                   <<"nextPageToken">> => Next}};
-        {error, invalid_page_token} ->
-            throw(beamai_a2a_errors:new(invalid_params, <<"invalid pageToken">>))
-    end.
+    _ = lookup_any(Server, TaskId, Ctx, P),
+    PageSize = case opt_int(P, <<"pageSize">>) of
+        N when is_integer(N), N > 0 -> min(N, ?MAX_PAGE_SIZE);
+        _ -> ?MAX_PAGE_SIZE
+    end,
+    Offset = case decode_page_token(maps:get(<<"pageToken">>, P, undefined)) of
+        {ok, O} -> O;
+        error -> throw(beamai_a2a_errors:new(invalid_params, <<"invalid pageToken">>))
+    end,
+    {ok, All} = beamai_a2a_store:list_push_configs(maps:get(store, Config), TaskId),
+    Page = lists:sublist(All, Offset + 1, PageSize),
+    Next = case Offset + PageSize < length(All) of
+        true -> encode_page_token(Offset + PageSize);
+        false -> <<>>
+    end,
+    {ok, #{<<"configs">> => [beamai_a2a_convert:encode_push_config(C) || C <- Page],
+           <<"nextPageToken">> => Next}}.
 
-delete_push_config(P, #{server := Server} = Ctx) ->
+delete_push_config(P, #{server := Server, config := Config} = Ctx) ->
     require_capability(push_notifications, Ctx),
     TaskId = req_string(P, <<"taskId">>),
     Id = req_string(P, <<"id">>),
-    _ = lookup(Server, TaskId, scope(Ctx, tenant(P))),
-    ok = beamai_a2a_push:delete(TaskId, Id),
+    _ = lookup_any(Server, TaskId, Ctx, P),
+    ok = beamai_a2a_store:delete_push_config(maps:get(store, Config), TaskId, Id),
+    case beamai_a2a_server:live_pid(Server, TaskId) of
+        {ok, Pid} -> beamai_a2a_task:refresh_push_configs(Pid);
+        error -> ok
+    end,
     {ok, #{}}.
+
+lookup_any(Server, TaskId, Ctx, P) ->
+    case beamai_a2a_server:lookup(Server, TaskId, scope(Ctx, tenant(P))) of
+        {error, not_found} -> throw(task_not_found(TaskId));
+        Found -> Found
+    end.
 
 %%====================================================================
 %% GetExtendedAgentCard
@@ -516,12 +622,6 @@ tenant(P) ->
         _ -> undefined
     end.
 
-lookup(Server, TaskId, Scope) ->
-    case beamai_a2a_server:lookup(Server, TaskId, Scope) of
-        {ok, Pid} -> Pid;
-        {error, not_found} -> throw(task_not_found(TaskId))
-    end.
-
 snapshot(Pid, TaskId) ->
     case beamai_a2a_task:get(Pid) of
         {ok, Snap} -> Snap;
@@ -537,9 +637,9 @@ subscribe(Pid) ->
 task_not_found(TaskId) ->
     beamai_a2a_errors:new(task_not_found, <<"Task not found">>, #{taskId => TaskId}).
 
-new_stream(Pid, TaskId, Mode, Queue) ->
-    #{task => Pid, task_id => TaskId, mode => Mode, queue => Queue,
-      closing => false, monitor => erlang:monitor(process, Pid)}.
+new_stream(Pid, TaskId, Mode, Queue, HistLen) ->
+    #{task => Pid, task_id => TaskId, mode => Mode, queue => Queue, closing => false,
+      monitor => erlang:monitor(process, Pid), history_length => HistLen}.
 
 ends_stream(send, State) ->
     beamai_a2a_types:is_terminal_state(State) orelse beamai_a2a_types:is_interrupted_state(State);

@@ -28,7 +28,7 @@
 
 - **协议支持**: A2A、MCP 和 AG-UI
   - Agent-to-Agent 通信协议（A2A 1.0：JSON-RPC 与 HTTP+JSON 两种绑定、SSE 流式、
-    任务中断续接、多份推送配置、扩展名片与 JWS 签名）
+    任务中断续接、多份推送配置、扩展名片与 JWS 签名、任务与推送配置可插拔存储）
   - Model Context Protocol 集成（默认 `2026-07-28` modern era，legacy 可显式启用）
   - Agent 事件流运行时：会话持久化、断线重连、状态差分、认证与限流、SubAgent lane
 
@@ -210,6 +210,7 @@ apps/
 ├── beamai_a2a/         # A2A 协议实现
 │   ├── Server         # 注册表、任务进程、执行器、推送
 │   ├── Bindings       # JSON-RPC 与 HTTP+JSON（REST）绑定
+│   ├── Store          # 存储接口与内存实现（可换持久化）
 │   └── Client         # A2A 客户端
 │
 ├── beamai_mcp/         # MCP 协议实现
@@ -457,7 +458,7 @@ BeamAI 使用 Gun 作为唯一 HTTP 后端（支持 HTTP/2）。
 | **beamai_llm** | LLM 客户端：支持 OpenAI、OpenAI Responses、Anthropic、DeepSeek、Zhipu、DashScope、Ollama、xAI、Moonshot/Kimi、OpenRouter、SiliconFlow | BeamAI | [外部文档](https://github.com/TTalkPro/beamai) |
 | **beamai_agent** | Agent 实现：ReAct 模式、回调系统、中断/恢复、SubAgent | BeamAI | [外部文档](https://github.com/TTalkPro/beamai) |
 | **beamai_tools** | 工具和中间件系统：Tool 模块、Middleware、安全验证 | 本项目 | [README](apps/beamai_tools/README.md) |
-| **beamai_a2a** | A2A 1.0 协议：Agent 间通信、服务端/客户端，JSON-RPC 与 HTTP+JSON 两种绑定、SSE 流式、推送、扩展名片与 JWS 签名 | 本项目 | [README](apps/beamai_a2a/README.md)、[设计](designs/a2a_v1.md) |
+| **beamai_a2a** | A2A 1.0 协议：Agent 间通信、服务端/客户端，JSON-RPC 与 HTTP+JSON 两种绑定、SSE 流式、推送、扩展名片与 JWS 签名、可插拔存储、执行器可只回 Message | 本项目 | [README](apps/beamai_a2a/README.md)、[设计](designs/a2a_v1.md)、[存储与只回 Message](designs/a2a_v1_store_message.md) |
 | **beamai_mcp** | MCP 协议：Model Context Protocol 实现 | 本项目 | [README](apps/beamai_mcp/README.md) |
 | **beamai_agui** | AG-UI Runtime：事件编排、会话、HTTP/SSE、插件 | 本项目 | [README](apps/beamai_agui/README.md) |
 | **beamai_rag** | RAG 功能：文档分割、向量嵌入、相似度搜索、重排序、上下文生成 | 本项目 | [README](apps/beamai_rag/README.md) |
@@ -524,7 +525,7 @@ test_zhipu_anthropic:test_agent_with_tools().   %% Agent 工具调用
 |------|------|
 | **OTP 应用（本项目）** | 7 个 |
 | **核心依赖（BeamAI）** | 3 个 |
-| **源代码模块（本项目）** | 118 个 |
+| **源代码模块（本项目）** | 120 个 |
 
 **本项目应用：**
 - beamai_tools
