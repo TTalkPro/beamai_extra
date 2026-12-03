@@ -1,5 +1,30 @@
 # Changelog
 
+## [2.7.0] - 2026-12-03
+
+接 [2.6.0](designs/a2a_v1.md) 的 A2A 1.0 重写，本版给 `beamai_a2a` 补上**存储接口**
+与**只回 Message** 两件事（设计见
+[designs/a2a_v1_store_message.md](designs/a2a_v1_store_message.md)）。
+
+### Added
+
+- **存储接口** `beamai_a2a_store`（behaviour）与缺省内存实现 `beamai_a2a_store_memory`
+  （可选 `ttl`、`max_tasks`）：任务与推送配置都经它读写；server 选项 `store`。
+  任务进程每次变化整条写穿；终态 / 空闲的进程会退休（`task_retention` 缺省 60 s、
+  `task_idle_timeout` 缺省 5 min），之后按记录重建；停在 SUBMITTED / WORKING 的孤儿记录
+  重建时置 FAILED。设计见 [designs/a2a_v1_store_message.md](designs/a2a_v1_store_message.md)。
+- **只回 Message**：执行器返回 `{message, Content}` 时 `SendMessage` 结果为
+  `{"message": ...}`（流式为单个 message 事件），不留任务。新任务在阻塞 / 流式下以临时任务
+  起跑，首个对外可见动作才提交。
+
+### Changed
+
+- 缺 `A2A-Version` 头或空值按 1.0 处理；删除 `default_version` 选项。明确写了不支持的版本
+  仍返回 VersionNotSupported。
+- `beamai_a2a_push` 只负责投递（配置在存储里，由任务进程缓存后交给它）；
+  `beamai_a2a_server` 只记活着的任务进程，新增 `lookup/3`、`activate/3`。
+- `task_retention` 缺省由 `infinity` 改为 60 s（只影响进程驻留，记录仍在存储）。
+
 ## [2.6.0] - 2026-12-03
 
 本版把 `beamai_a2a` 整体重写为 **A2A 1.0.0** 实现（设计见
