@@ -1,6 +1,6 @@
 {application, beamai_privacy, [
     {description, "BeamAI Privacy - 发给模型前脱敏、回来后还原（规则 + llama.cpp 识别器）"},
-    {vsn, "2.7.0"},
+    {vsn, "2.8.0"},
     {registered, []},
     %% crypto：HMAC 占位符与 SHA-256 缓存键；beamai_core：filter 契约与 HTTP 客户端。
     %% 本应用无进程树：映射表、识别器都由宿主按需启动、自己持有。

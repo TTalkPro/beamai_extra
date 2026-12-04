@@ -8,7 +8,7 @@ English | [中文](README.md)
 
 A high-performance AI Agent extension framework based on [BeamAI](https://github.com/TTalkPro/beamai), providing a complete Agent development toolkit.
 
-This project depends on the `v2.0.0` tag of the [BeamAI core library](https://github.com/TTalkPro/beamai) and includes the following extension features:
+This project depends on the `v2.1.0` tag of the [BeamAI core library](https://github.com/TTalkPro/beamai) and includes the following extension features:
 
 ## Features
 
@@ -260,7 +260,7 @@ apps/
 ```
 
 **Dependency Notes:**
-- This project depends on the `v2.0.0` tag of [BeamAI](https://github.com/TTalkPro/beamai) via `rebar.config`
+- This project depends on the `v2.1.0` tag of [BeamAI](https://github.com/TTalkPro/beamai) via `rebar.config`
 - Core functionality (ChatClient, LLM, SimpleAgent) is provided by BeamAI
 - This project focuses on protocol support (A2A, MCP, AG-UI), the tool system, RAG features, privacy masking, and command sandboxing
 

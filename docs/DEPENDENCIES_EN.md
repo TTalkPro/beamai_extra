@@ -6,11 +6,11 @@ This document describes the runtime and application dependencies for the current
 
 ## Upstream BeamAI
 
-Upstream applications are fetched with `git_subdir`. `rebar.config` declares `{tag, "v2.0.0"}`;
+Upstream applications are fetched with `git_subdir`. `rebar.config` declares `{tag, "v2.1.0"}`;
 the committed `rebar.lock` is authoritative for builds. All three upstream applications currently resolve to:
 
 ```text
-08aa844a11791fabc20ff2dab19ea82a71343881
+cec929539bc67923d1da3006670c68104244d94e
 ```
 
 Read-only verification:

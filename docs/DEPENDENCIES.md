@@ -6,11 +6,11 @@
 
 ## 上游 BeamAI
 
-上游依赖通过 `git_subdir` 引入，`rebar.config` 声明 `{tag, "v2.0.0"}`；
+上游依赖通过 `git_subdir` 引入，`rebar.config` 声明 `{tag, "v2.1.0"}`；
 实际构建以提交过的 `rebar.lock` 为准。当前三个上游应用都锁定在：
 
 ```text
-08aa844a11791fabc20ff2dab19ea82a71343881
+cec929539bc67923d1da3006670c68104244d94e
 ```
 
 只读校验：

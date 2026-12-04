@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.8.0] - 2026-12-04
+
+### Changed
+
+- 上游 BeamAI 依赖升级到 `v2.1.0` tag（commit `cec929539bc67923d1da3006670c68104244d94e`），
+  `beamai_core` / `beamai_llm` / `beamai_agent` 三个应用同步；`rebar.lock`、
+  `scripts/check_dependency_lock.escript` 与依赖文档随之更新。
+- 本仓库各应用版本号与 relx release 版本统一升到 `2.8.0`。
+
 ## [2.7.0] - 2026-12-03
 
 接 [2.6.0](designs/a2a_v1.md) 的 A2A 1.0 重写，本版给 `beamai_a2a` 补上**存储接口**
