@@ -22,13 +22,17 @@
 %%% ```erlang
 %%% beamai_agent:new(#{
 %%%     llm => LlmConfig,
-%%%     max_tool_calls => 30,        %% 整轮 run 的工具调用总数上限（缺省 infinity）
-%%%     max_tool_iterations => 10    %% 正交：限"来回几轮"
+%%%     max_tool_calls => 30,                %% 整轮 run 的工具调用总数上限（缺省 150）
+%%%     max_tool_calls_per_tool => 10,       %% 每个工具的上限（缺省 40）；infinity = 不设限
+%%%     tool_call_limit_mode => tell_model,  %% 缺省；或 error
+%%%     max_tool_iterations => 10            %% 正交：限"来回几轮"
 %%% })
 %%% '''
 %%%
-%%% 超限返回 `{error, {max_tool_calls, CallsMade}}'，与既有的
-%%% `{error, {max_tool_iterations, _}}' 对称。
+%%% 缺省 `tell_model'：超限的调用不执行，合成"已达上限"结果交给模型，run 继续。
+%%% `error'：总数超限返回 `{error, {max_tool_calls, CallsMade}}'（与既有的
+%%% `{error, {max_tool_iterations, _}}' 对称），每工具超限返回
+%%% `{error, {tool_call_limit_exceeded, #{tool, limit, calls}}}'。
 %%%
 %%% 另注：`max_iterations` 与 `max_model_calls` 在 around_chat 里是同步递增的，
 %%% 两者实为同一个计数，谁小谁先触发。真正的"迭代"应在 around_turn 计，但 turn

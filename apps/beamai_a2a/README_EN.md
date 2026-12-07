@@ -76,6 +76,16 @@ Server options: `card`, `extended_card`, `executor`, `agent_config`, `streaming`
 
 Executors run in their own process: a crash fails the task; `CancelTask` kills it.
 
+**HITL agents need a custom executor.** The default executor builds a fresh agent per message
+and runs `beamai_agent:run/2`; it keeps no state. When the agent pauses (`interrupt_tools`, an
+`on_tool_call` interrupt, or beamai 2.2.0 tool confirmation via `requires_confirmation` /
+`confirmation`) it cannot resume, so it returns `{error, {agent_interrupted, InterruptType}}`
+and the task becomes `FAILED`. It does **not** pretend to be `INPUT_REQUIRED`: the next message
+would start a new agent from scratch and could not resume that pause. For human-in-the-loop,
+write an executor that gives the agent a `pause_store` and a `conversation_id` (e.g. the
+`context_id`), returns `{input_required, Q}` on interrupt, and resumes on the next message with
+`beamai_agent:resume/3` (`beamai_agent:confirm/3` for confirmation pauses).
+
 **Message-only replies.** For blocking and streaming sends a new task starts *provisional*:
 not registered, not stored, no events. The first externally visible action (a status with a
 message, an interrupted or terminal state, an artifact, a blocking timeout) commits it. If the

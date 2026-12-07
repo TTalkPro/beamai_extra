@@ -201,18 +201,27 @@ Config = #{
     content := binary(),               %% LLM 最终回复文本
     tool_calls_made => [map()],        %% 本轮执行的所有工具调用记录
     finish_reason => binary(),         %% LLM 停止原因
-    usage => map(),                    %% Token 使用统计
+    usage => map(),                    %% Token 使用统计（最后一次 LLM 调用）
+    total_usage => map(),              %% 本次 run / resume 内全部 LLM 调用累计（beamai 2.2.0）
     iterations => non_neg_integer()    %% 工具循环迭代次数
 }.
 
 -type interrupt_info() :: #{
     reason := term(),                  %% 中断原因
-    interrupt_type := tool_request | tool_result | callback,
-    interrupted_tool_call => map(),
+    interrupt_type := tool_request | tool_result | callback | env_retry | confirmation,
+    interrupted_tool_call => map(),    %% confirmation 时只是待确认的第一个
     completed_results => [map()],
+    pending_tool_calls => [map()],     %% confirmation：待确认调用 #{id, name, arguments}
+    tool_calls => [map()],             %% confirmation：整批调用
     created_at := integer()
 }.
 ```
+
+确认暂停（`interrupt_type = confirmation`，工具标了 `requires_confirmation` 或命中
+agent 的 `confirmation` 配置）用 `beamai_agent:confirm(Agent, #{CallId => approve |
+{approve, Args} | reject | {reject, Note}})` 逐个决策（每个待确认调用都要有，否则
+`{error, {missing_decisions, Ids}}`），或 `resume(Agent, <<"approved">> | <<"rejected">>)`
+整批决策。
 
 ---
 
@@ -411,7 +420,7 @@ beamai_middleware_presets:default(#{
 
 | Middleware | 模块 | 主要配置 |
 |------------|------|----------|
-| 调用限制 | `middleware_call_limit` | `max_model_calls`, `max_tool_calls`, `max_iterations` |
+| 调用限制 | `middleware_call_limit` | `max_model_calls`, `max_iterations` |
 | 上下文摘要 | `middleware_summarization` | `window_size`, `max_tokens`, `summarize` |
 | 人工审批 | `middleware_human_approval` | `mode`, `timeout`, `tools` |
 | 工具重试 | `middleware_tool_retry` | `max_retries`, `backoff` |

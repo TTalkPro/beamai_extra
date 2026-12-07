@@ -29,6 +29,18 @@
 %%%
 %%% 执行器在独立进程里跑；崩溃时任务置 FAILED，取消任务时进程被杀。
 %%%
+%%% == HITL agent 要自己写执行器 ==
+%%%
+%%% 缺省执行器每条消息新建一个 agent 跑 `beamai_agent:run/2`，**不留任何状态**。
+%%% agent 停在中断上（`interrupt_tools`、`on_tool_call` 返回 interrupt、beamai 2.2.0
+%%% 的工具确认 `requires_confirmation` / `confirmation` 配置）时它无从续跑，于是
+%%% 返回 `{error, {agent_interrupted, InterruptType}}'，任务置 FAILED。
+%%% **不伪装成 INPUT_REQUIRED**：下一条消息进来会再新建一个 agent 从头跑，根本
+%%% 接不上那次暂停。需要人在回路的 agent 请写自定义执行器：给 agent 配
+%%% `pause_store` + `conversation_id`（如取 A2A 的 context_id），中断时返回
+%%% `{input_required, Q}'，下一条消息到来时用 `beamai_agent:resume/3`
+%%% （确认暂停用 `beamai_agent:confirm/3`）续跑。
+%%%
 %%% == 只回 Message ==
 %%%
 %%% 阻塞 / 流式发送的新任务以"临时任务"起跑（见 {@link beamai_a2a_task}）：
@@ -99,6 +111,9 @@ agent_execute(Ctx, AgentConfig) ->
         {ok, Agent} ->
             case beamai_agent:run(Agent, Input) of
                 {ok, #{content := Content}, _NewAgent} -> {ok, Content};
+                {interrupt, Info, _PausedAgent} ->
+                    %% 无状态执行器续不了跑（见模块头「HITL agent 要自己写执行器」）
+                    {error, {agent_interrupted, maps:get(interrupt_type, Info, unknown)}};
                 {error, Reason} -> {error, Reason}
             end;
         {error, Reason} ->

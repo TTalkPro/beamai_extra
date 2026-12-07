@@ -44,7 +44,8 @@
 -module(beamai_agui_thread).
 
 -export([store/0, available_store/0, store_name/0, backend/0]).
--export([pending/1, pending_tool_call/1, pending_tool_call_id/1, clear/1]).
+-export([pending/1, pending_tool_call/1, pending_tool_call_id/1, confirmation_calls/1,
+         clear/1]).
 
 -define(DEFAULT_STORE_NAME, beamai_agui_pause_store).
 
@@ -140,6 +141,19 @@ pending_tool_call(Snapshot) when is_map(Snapshot) ->
     maps:get(pending_tool, Snapshot, undefined);
 pending_tool_call(_) ->
     undefined.
+
+%% @doc 确认暂停（beamai 2.2.0 `interrupt_type = confirmation`）的待确认调用
+%%
+%% 确认暂停整批停下，待确认的可能不止一个：它们在快照的
+%% `interrupt_state.pending_tool_calls` 里（原始 tool_call 形态）。快照顶层的
+%% `pending_tool` 只是其中第一个，**不能**拿它代表整批 —— 所以单独给一个入口。
+%% 其它暂停返回 none，照旧走 pending_tool_call/1。
+-spec confirmation_calls(beamai_pause_store:snapshot()) -> {ok, [map()]} | none.
+confirmation_calls(#{interrupt_state := #{phase := confirmation,
+                                          pending_tool_calls := [_ | _] = Pending}}) ->
+    {ok, Pending};
+confirmation_calls(_) ->
+    none.
 
 %% @doc 被中断的 tool_call 的 id —— 前端要用它把答复对回那次调用
 -spec pending_tool_call_id(beamai_pause_store:snapshot()) -> binary() | undefined.

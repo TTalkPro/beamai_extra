@@ -212,7 +212,7 @@ AG-UI 的**非弃用**事件类型全部实现（`beamai_agui_event` 里各有�
 | `STATE_SNAPSHOT` | 每次 run 开头，把请求带来的 `state` 作为基线发回 |
 | `STATE_DELTA` | `on_state_change`，与上一份算 JSON Patch |
 | `RUN_FINISHED.outcome` | 暂停时带 `{type:"interrupt", interrupts:[…]}`（见下） |
-| `RUN_FINISHED.usage` | run 结果里的 token 用量（**数组**，没有就不发这一位） |
+| `RUN_FINISHED.usage` | 整个 run 的 token 用量（取 beamai 2.2.0 的 `total_usage` —— 工具循环里每次 LLM 调用的累计；老上游没有时退回 `usage`）。**数组**，没有就不发这一位 |
 | `RUN_STARTED.parentRunId` | 请求带的 `parentRunId`，**原样带着走**，我们不解释它 |
 
 `message_id` 与 `tool_call_id` 都来自上游 `beamai_agent` 的回调 —— 没有它们
@@ -220,12 +220,12 @@ AG-UI 的**非弃用**事件类型全部实现（`beamai_agui_event` 里各有�
 
 ## HITL：一次 run 跨两个请求
 
-agent 停下来等人（`interrupt_tools` 命中、或 `on_tool_call` 返回
-`{interrupt, _}`）时：
+agent 停下来等人（`interrupt_tools` 命中、`on_tool_call` 返回
+`{interrupt, _}`、或 beamai 2.2.0 的工具确认 —— 见下文「确认暂停」）时：
 
 1. 上游把**中断态快照**按 `conversation_id` 落进 pause store；
-2. runtime 发一个 `CUSTOM(interrupt)`（带 `toolCallId` / `toolCallName` / `args`）
-   加 `RUN_FINISHED`，这次 HTTP 请求就结束了；
+2. runtime 发 `RUN_FINISHED` + `outcome:{type:"interrupt", interrupts:[…]}`
+   （每条带 `toolCallId` 与 `metadata.pendingTool`），这次 HTTP 请求就结束了；
 3. 前端此时看到的是一个**没有结果**的 `TOOL_CALL_START/ARGS/END` —— 那就是
    「等你回话」；
 4. 下一个请求进来，runtime 发现该 thread 有未决暂停，转入续跑：把人给的答复
@@ -296,6 +296,66 @@ interrupt 的 `toolCallId` 同源，前端把审批条挂回那张工具卡片�
 
 曾经这里还并发一条 `CUSTOM(interrupt)` 作为「我们先于协议实现的那份」。**已经
 去掉**：同一件事发两遍，接入方看日志会以为是两件事，而且两份总有一天会不同步。
+
+### 确认暂停：一批多个待确认调用
+
+beamai 2.2.0 起，工具标了 `requires_confirmation`（或命中 agent 的 `confirmation`
+配置）时，上游在执行本批**任何**调用之前整批停下（`interrupt_type = confirmation`），
+待确认的可能不止一个。runtime 把它摊成**每个待确认调用一条** interrupt：
+
+```json
+{"type": "RUN_FINISHED", "threadId": "t1", "runId": "r1",
+ "outcome": {"type": "interrupt", "interrupts": [
+   {"id": "c1", "toolCallId": "c1", "reason": "需要审批: rm",
+    "responseSchema": {"type": "object", "required": ["decision"], "properties": {"decision": {"type": "string", "enum": ["approved", "rejected"]}}},
+    "metadata": {"kind": "approval", "interruptType": "confirmation",
+                 "pendingTool": {"name": "rm", "args": {"path": "a"}}}},
+   {"id": "c2", "toolCallId": "c2", "reason": "需要审批: rm", "responseSchema": {"...": "同上"},
+    "metadata": {"kind": "approval", "interruptType": "confirmation",
+                 "pendingTool": {"name": "rm", "args": {"path": "b"}}}}]}}
+```
+
+`id` = 那次调用的 tool-call id；`kind` 照旧按前端工具规则判（实际上总是
+`approval`：上游先查中断工具，前端工具进不了确认批次）。同批里不需要确认的调用
+没有 interrupt，续跑时随批照常执行。
+
+续跑请求在 `resume[]` 里**逐条**答复，翻成上游 `beamai_agent:confirm/3` 的决策 map，
+走流式的 `beamai_agent:stream_resume(Agent, confirm, #{decisions => …})`：
+
+```json
+{"threadId": "t1", "messages": [],
+ "resume": [
+   {"interruptId": "c1", "status": "resolved", "payload": {"decision": "approved"}},
+   {"interruptId": "c2", "status": "resolved",
+    "payload": {"decision": "rejected", "message": "b 还要用"}}]}
+```
+
+| 条目 | 上游决策 |
+|---|---|
+| `decision: approved` | `approve` |
+| `decision: approved` + `payload.args`（对象） | `{approve, Args}` —— 换参数再执行 |
+| `decision: rejected` | `reject` |
+| `decision: rejected` + `payload.message` | `{reject, Message}` —— 理由交给模型 |
+
+决定的取法同上文（`payload.decision` → `decision` → 决策词式的 `status`）。被拒的
+调用由 runtime 补一条 `TOOL_CALL_RESULT`（上游直接合成拒绝结果、不经
+`on_tool_result`），批准的由上游执行时照常发出。
+
+**少答一条就整次不认**：回 `RUN_ERROR`，`code` = `missing_decisions`，`message`
+列出缺的 interrupt id（如 `missing resume decisions for interrupt ids: c2`）；某条
+既不是批准也不是拒绝（`reply`、只有 `status:"resolved"`）则 `code` =
+`invalid_decisions`。两种情况都**不执行任何调用**，暂停原样留在 store 里，客户端
+补齐再发一次即可 —— 与上游 `{error, {missing_decisions, Ids}}` 同一口径。不把缺的
+当成拒绝：客户端多半只是漏发了一条，悄悄拒掉一个人还没看过的调用，跟悄悄批准
+一样是把意思安到别人头上。
+
+**整批写法照旧可用**：一条 id 都没对上时，一条不带 `interruptId` 的 `resume[]`
+或 `forwardedProps.resume`，决定是 `approved` / `rejected` 就对全部待确认调用生效。
+最后一条 user 消息**不算**整批决定（续跑请求常把整段 messages 重发一遍）。
+
+`beamai_agui_session:status/1` 的 `awaiting` 在确认暂停时另带
+`interrupt_type => confirmation` 与 `pending_tool_calls => [#{tool_call_id, tool_name,
+args}]`（顶层三键仍是第一个调用，老读者不用改）。
 
 **存的是纯数据**（中断态、被中断的 tool_call、已完成的结果、迭代计数），
 不存 ChatClient / tools / callbacks —— 那些由工厂在下个请求里重建。所以

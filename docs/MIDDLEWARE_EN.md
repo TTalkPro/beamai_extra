@@ -127,19 +127,26 @@ FilterCtx = #{
 
 ### 1. middleware_call_limit - Call Limit
 
-Limits various call counts during function invocation.
-
-**Hooks**: `pre_chat`, `pre_invocation`, `post_invocation`
-**Priority**: 10 (executes first)
+Limits model calls (`around_chat`).
 
 ```erlang
 {middleware_call_limit, #{
     max_model_calls => 20,           %% Maximum model call count
-    max_tool_calls => 50,            %% Maximum total tool call count
-    max_tool_calls_per_turn => 10,   %% Maximum tool calls per turn
-    max_iterations => 15,            %% Maximum iterations
+    max_iterations => 15,            %% Maximum iterations (same counter as max_model_calls)
     on_limit_exceeded => halt        %% Action when exceeded: halt | warn_and_continue
 }}
+```
+
+**Tool-call limits live on the agent, not here** (this middleware's old `max_tool_calls` /
+`max_tool_calls_per_turn` never took effect and were removed). Since beamai 2.2.0 they are
+**on by default**:
+
+```erlang
+beamai_agent:new(#{
+    max_tool_calls => 150,               %% total tool calls per run (default 150)
+    max_tool_calls_per_tool => 40,       %% per tool (default 40); infinity = no limit
+    tool_call_limit_mode => tell_model   %% default: skip over-limit calls and tell the model; error: end the run with an error
+})
 ```
 
 ### 2. middleware_human_approval - Human Approval

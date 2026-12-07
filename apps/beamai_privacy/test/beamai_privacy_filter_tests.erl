@@ -139,3 +139,35 @@ drain() ->
     receive {tok, T} -> [T | drain()]
     after 0 -> []
     end.
+
+%% beamai 2.2.0：Anthropic 不认识的内容块以 `#{type := unknown, raw := map()}` 留在
+%% content_blocks 里并原样回放。它是 provider 自己的字节（可能带签名），两侧都
+%% **一个字节都不动**：请求侧不遮、响应侧不还原 —— 回放时 provider 拿回的就是它发出的。
+unknown_content_blocks_pass_through_test() ->
+    M = masker(),
+    F = beamai_privacy_filter:new(M),
+    Ph = ph(<<"EMAIL">>, ?EMAIL),
+    ReqUnknown = #{type => unknown,
+                   raw => #{<<"type">> => <<"server_tool_use">>,
+                            <<"input">> => #{<<"q">> => Ph}}},
+    Msgs = [#{role => user, content => <<"mail ", ?EMAIL/binary>>},
+            #{role => assistant, content => <<"ok">>,
+              content_blocks => [ReqUnknown, #{type => text, text => <<"ok">>}]}],
+    {ok, Masked, _} = beamai_privacy_filter:mask_messages(M, Msgs),
+    [#{content := UserOut}, #{content_blocks := [ReqOut, _]}] = Masked,
+    ?assertEqual(nomatch, binary:match(UserOut, ?EMAIL)),
+    ?assertEqual(ReqUnknown, ReqOut),
+    RespUnknown = #{type => unknown,
+                    raw => #{<<"type">> => <<"web_search_tool_result">>,
+                             <<"content">> => [#{<<"text">> => Ph}]}},
+    Next = fun(Req) ->
+               #{response => beamai_chat_response:new(
+                                #{content => Ph,
+                                  content_blocks => [RespUnknown, #{type => text, text => Ph}]}),
+                 context => maps:get(context, Req)}
+           end,
+    #{response := R} = (around(F))(#{messages => Msgs, context => #{}, opts => #{}}, #{}, Next),
+    [RespOut, Text] = maps:get(content_blocks, R),
+    ?assertEqual(RespUnknown, RespOut),
+    %% 旁边的 text 块照常还原
+    ?assertEqual(?EMAIL, maps:get(text, Text)).

@@ -117,8 +117,9 @@ AG-UI threadId  ==  beamai conversation_id  ==  pause_store 的键
 ### HITL 的一次完整往返
 
 1. agent 停下来等人 → 上游落库快照；
-2. runtime 发 `CUSTOM(interrupt)`（带 `toolCallId` / `toolCallName` / `args`）
-   加 `RUN_FINISHED`，这次 HTTP 请求结束；
+2. runtime 发 `RUN_FINISHED` + `outcome:"interrupt"`（被中断的调用各一条 interrupt，
+   带 `toolCallId` 与 `metadata.pendingTool`；确认暂停的多条答复见
+   `apps/beamai_agui/README.md`「确认暂停」），这次 HTTP 请求结束；
 3. 前端此时看到的是一个**没有结果**的 `TOOL_CALL_START/ARGS/END` —— 那就是
    「等你回话」；
 4. 下个请求进来，runtime 发现该 thread 有未决暂停，转入续跑。

@@ -1,5 +1,47 @@
 # Changelog
 
+## [2.9.0] - 2026-12-07
+
+### Changed
+
+- 上游 BeamAI 依赖升级到 `v2.2.1` tag（commit `7cd2455c165918ce3e15aae6213f8441c6b61189`），
+  `beamai_core` / `beamai_llm` / `beamai_agent` 三个应用同步；`rebar.lock`、
+  `scripts/check_dependency_lock.escript` 与依赖文档随之更新。v2.2.1 修了上游拒绝语等中文缺 `/utf8`
+  的乱码：AG-UI 被拒调用的 `TOOL_CALL_RESULT` 与模型收到的工具结果现在是同一段文字
+  （`beamai_agui_confirmation_tests` 加了两侧一致的断言）。
+- 本仓库各应用版本号与 relx release 版本统一升到 `2.9.0`。
+- **随上游继承的新缺省**：agent 的工具调用限额缺省开启 —— `max_tool_calls` 150、
+  `max_tool_calls_per_tool` 40，`tool_call_limit_mode` 缺省 `tell_model`（超限的调用不执行，
+  合成"已达上限"结果交给模型，run 继续，**不再**返回 `{error, {max_tool_calls, _}}`；要旧的
+  报错行为请显式配 `tool_call_limit_mode => error`，要不设限请配 `infinity`）。拒答不再被
+  校验 filter 重试；Anthropic 不认识的内容块以 `#{type := unknown, raw := map()}` 留在
+  `content_blocks` 里并原样回放。`middleware_call_limit` 模块说明、
+  `docs/MIDDLEWARE(_EN).md`、`docs/API_REFERENCE(_EN).md` 已按此更新（中间件文档里早已删除的
+  `max_tool_calls` / `max_tool_calls_per_turn` 一并去掉）。
+- **AG-UI 确认暂停**（`beamai_agui`）：上游 2.2.0 新增的 `confirmation` 中断（工具标了
+  `requires_confirmation` 或命中 agent 的 `confirmation` 配置，整批停下）现在按**每个待确认
+  调用一条** interrupt 发进 `RUN_FINISHED.outcome.interrupts[]`（`id` = tool-call id，
+  `metadata.interruptType = "confirmation"`，带工具名与参数）；续跑把 `resume[]` 逐条翻成
+  决策 map，走 `beamai_agent:stream_resume(Agent, confirm, #{decisions => ...})`。批准可带
+  `payload.args` 换参数，拒绝的 `payload.message` 作为理由；被拒调用的 `TOOL_CALL_RESULT`
+  由 runtime 补发。少答一条回 `RUN_ERROR`（`code: "missing_decisions"`，消息列出缺的
+  interrupt id），某条既非批准也非拒绝回 `code: "invalid_decisions"`，两种都不执行任何调用、
+  暂停保留。一条不带 id 的整批 `approved` / `rejected` 照旧可用。单个调用的暂停（审批 /
+  前端工具 / ask-user）行为不变。新增 `beamai_agui_thread:confirmation_calls/1`、
+  `beamai_agui_types:confirmation_resume/2`、`beamai_agui_emitter:run_error/3`；
+  `beamai_agui_session:status/1` 的 `awaiting` 在确认暂停时另带 `pending_tool_calls`。
+  格式见 `apps/beamai_agui/README.md`「确认暂停」。
+- **AG-UI 用量**：`RUN_FINISHED.usage` 改报整个 run 的累计（上游 `total_usage`），老上游没有
+  时退回 `usage`（只是最后一次 LLM 调用）。
+
+### Fixed
+
+- `beamai_a2a` 缺省执行器遇到 `beamai_agent:run/2` 返回 `{interrupt, Info, Agent}` 时不再
+  case_clause 崩溃，改为 `{error, {agent_interrupted, InterruptType}}`（任务 `FAILED`）。
+  缺省执行器无状态、续不了跑，故意不伪装成 `INPUT_REQUIRED`；需要人在回路的 agent 请写自定义
+  执行器（见 `apps/beamai_a2a/README(_EN).md`）。
+- `beamai_privacy_filter`：补测试确认 `type := unknown` 的内容块在请求侧与响应侧都原样通过。
+
 ## [2.8.0] - 2026-12-04
 
 ### Changed

@@ -201,18 +201,27 @@ Config = #{
     content := binary(),               %% LLM final reply text
     tool_calls_made => [map()],        %% All tool call records from this turn
     finish_reason => binary(),         %% LLM stop reason
-    usage => map(),                    %% Token usage statistics
+    usage => map(),                    %% Token usage of the last LLM call
+    total_usage => map(),              %% Sum over every LLM call in this run / resume (beamai 2.2.0)
     iterations => non_neg_integer()    %% Tool loop iteration count
 }.
 
 -type interrupt_info() :: #{
     reason := term(),                  %% Interrupt reason
-    interrupt_type := tool_request | tool_result | callback,
-    interrupted_tool_call => map(),
+    interrupt_type := tool_request | tool_result | callback | env_retry | confirmation,
+    interrupted_tool_call => map(),    %% for confirmation: only the first pending call
     completed_results => [map()],
+    pending_tool_calls => [map()],     %% confirmation: pending calls #{id, name, arguments}
+    tool_calls => [map()],             %% confirmation: the whole batch
     created_at := integer()
 }.
 ```
+
+Confirmation pauses (`interrupt_type = confirmation`, from tools with `requires_confirmation`
+or the agent's `confirmation` config) are resumed with `beamai_agent:confirm(Agent,
+#{CallId => approve | {approve, Args} | reject | {reject, Note}})` — every pending call needs a
+decision, otherwise `{error, {missing_decisions, Ids}}` — or in bulk with
+`resume(Agent, <<"approved">> | <<"rejected">>)`.
 
 ---
 
@@ -411,7 +420,7 @@ beamai_middleware_presets:default(#{
 
 | Middleware | Module | Main Configuration |
 |------------|--------|-------------------|
-| Call Limit | `middleware_call_limit` | `max_model_calls`, `max_tool_calls`, `max_iterations` |
+| Call Limit | `middleware_call_limit` | `max_model_calls`, `max_iterations` |
 | Context Summarization | `middleware_summarization` | `window_size`, `max_tokens`, `summarize` |
 | Human Approval | `middleware_human_approval` | `mode`, `timeout`, `tools` |
 | Tool Retry | `middleware_tool_retry` | `max_retries`, `backoff` |

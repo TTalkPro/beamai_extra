@@ -127,19 +127,25 @@ FilterCtx = #{
 
 ### 1. middleware_call_limit - 调用限制
 
-限制函数调用过程中的各种调用次数。
-
-**钩子**: `pre_chat`, `pre_invocation`, `post_invocation`
-**优先级**: 10（最先执行）
+限制模型调用次数（`around_chat`）。
 
 ```erlang
 {middleware_call_limit, #{
     max_model_calls => 20,           %% 最大模型调用次数
-    max_tool_calls => 50,            %% 最大工具调用总次数
-    max_tool_calls_per_turn => 10,   %% 每轮最大工具调用数
-    max_iterations => 15,            %% 最大迭代次数
+    max_iterations => 15,            %% 最大迭代次数（与 max_model_calls 同一计数）
     on_limit_exceeded => halt        %% 超限行为: halt | warn_and_continue
 }}
+```
+
+**工具调用限额不在这里**，用 agent 自己的配置（本中间件旧的 `max_tool_calls` /
+`max_tool_calls_per_turn` 从未生效，已删除）。beamai 2.2.0 起它们**缺省就开着**：
+
+```erlang
+beamai_agent:new(#{
+    max_tool_calls => 150,               %% 整个 run 的工具调用总数（缺省 150）
+    max_tool_calls_per_tool => 40,       %% 每个工具（缺省 40）；infinity = 不设限
+    tool_call_limit_mode => tell_model   %% 缺省：超限调用不执行，告诉模型；error：run 以错误结束
+})
 ```
 
 ### 2. middleware_human_approval - 人工审批

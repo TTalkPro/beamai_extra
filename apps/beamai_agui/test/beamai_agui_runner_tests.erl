@@ -365,3 +365,36 @@ event_transform_crash_is_contained_test() ->
     after
         meck:unload(beamai_chat_model)
     end.
+
+%% RUN_FINISHED.usage 报的是**整个 run** 的用量（beamai 2.2.0 的 `total_usage`），
+%% 不是最后一次 LLM 调用的 `usage` —— 一轮工具循环两次调用，应当是两次之和
+usage_reports_run_total_test() ->
+    CC = counters:new(1, []),
+    meck:new(beamai_chat_model, [passthrough]),
+    meck:expect(beamai_chat_model, stream_chat,
+        fun(_Config, _Messages, _RawCb, _Opts) ->
+            counters:add(CC, 1, 1),
+            case counters:get(CC, 1) of
+                1 ->
+                    {ok, beamai_chat_response:new(
+                        #{content => null, tool_calls => [tc(<<"c1">>, <<"t1">>)],
+                          finish_reason => <<"tool_calls">>,
+                          usage => #{input_tokens => 10, output_tokens => 2,
+                                     total_tokens => 12}})};
+                _ ->
+                    {ok, beamai_chat_response:new(
+                        #{content => <<"hello">>, finish_reason => <<"stop">>,
+                          usage => #{input_tokens => 20, output_tokens => 3,
+                                     total_tokens => 23}})}
+            end
+        end),
+    try
+        Events = run_and_collect(factory()),
+        [Finished] = [E || E <- Events, maps:get(<<"type">>, E) =:= <<"RUN_FINISHED">>],
+        [Usage] = maps:get(<<"usage">>, Finished),
+        ?assertEqual(30, maps:get(<<"inputTokens">>, Usage)),
+        ?assertEqual(5, maps:get(<<"outputTokens">>, Usage)),
+        ?assertEqual(35, maps:get(<<"totalTokens">>, Usage))
+    after
+        meck:unload(beamai_chat_model)
+    end.

@@ -75,8 +75,11 @@ tool_side_limits_are_gone_test() ->
 agent_provides_tool_call_limit_test() ->
     {ok, State} = beamai_agent_state:create(#{llm => {mock, #{}}, max_tool_calls => 5}),
     ?assertEqual(5, maps:get(max_tool_calls, State)),
+    %% beamai 2.2.0 起缺省开（同 Spring AI）：总数 150 / 每工具 40，超限告诉模型
     {ok, Default} = beamai_agent_state:create(#{llm => {mock, #{}}}),
-    ?assertEqual(infinity, maps:get(max_tool_calls, Default)).
+    ?assertEqual(150, maps:get(max_tool_calls, Default)),
+    ?assertEqual(40, maps:get(max_tool_calls_per_tool, Default)),
+    ?assertEqual(tell_model, maps:get(tool_call_limit_mode, Default)).
 
 %% 限额是语义错误，不该被当成 transient 反复重试
 limit_error_is_not_retryable_test() ->

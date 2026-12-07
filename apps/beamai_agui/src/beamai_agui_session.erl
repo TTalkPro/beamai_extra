@@ -393,14 +393,22 @@ reload_awaiting(#{thread_id := ThreadId}) ->
         none ->
             undefined;
         {ok, Snapshot} ->
-            case beamai_agui_thread:pending_tool_call(Snapshot) of
-                TC when is_map(TC) ->
-                    {Id, Name, Args} = beamai_tool:parse_tool_call(TC),
-                    #{tool_call_id => Id, tool_name => Name, args => Args};
-                _ ->
-                    #{}
+            case beamai_agui_thread:confirmation_calls(Snapshot) of
+                {ok, Pending} ->
+                    %% 确认暂停：整批待确认调用都摊出来（顶层三键是第一个，老读者不用改）
+                    [First | _] = Calls = [awaiting_call(TC) || TC <- Pending],
+                    First#{interrupt_type => confirmation, pending_tool_calls => Calls};
+                none ->
+                    case beamai_agui_thread:pending_tool_call(Snapshot) of
+                        TC when is_map(TC) -> awaiting_call(TC);
+                        _ -> #{}
+                    end
             end
     end.
+
+awaiting_call(TC) ->
+    {Id, Name, Args} = beamai_tool:parse_tool_call(TC),
+    #{tool_call_id => Id, tool_name => Name, args => Args}.
 
 %%====================================================================
 %% 内部 - 事件出口

@@ -63,7 +63,7 @@
 -export([tool_open/4, tool_args/3, reasoning_delta/2]).
 -export([state_snapshot/1]).
 -export([run_started/1, run_finished/1, run_finished/2, run_finished/3]).
--export([run_interrupted/2, run_error/2]).
+-export([run_interrupted/2, run_error/2, run_error/3]).
 -export([emit/2]).
 
 -export_type([emitter/0]).
@@ -231,10 +231,15 @@ run_interrupted(#{table := Tab} = E, Interrupts) ->
 %% @doc RUN_ERROR（先闭合还开着的文本消息，避免留下不成对的 START）
 -spec run_error(emitter(), term()) -> ok.
 run_error(E, Reason) ->
+    run_error(E, format_reason(Reason), <<"agent_error">>).
+
+%% @doc RUN_ERROR，带一个客户端可判别的 `code`（如 `missing_decisions`）
+-spec run_error(emitter(), binary(), binary()) -> ok.
+run_error(E, Message, Code) when is_binary(Message), is_binary(Code) ->
     ok = close_reasoning(E),
     ok = close_open_text(E),
     ok = flush_step(E),
-    emit(E, beamai_agui_event:run_error(format_reason(Reason), <<"agent_error">>)).
+    emit(E, beamai_agui_event:run_error(Message, Code)).
 
 %%====================================================================
 %% 回调装配

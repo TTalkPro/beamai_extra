@@ -18,6 +18,17 @@
 %%% 中断态，`resume/3` 发现这点就回落去 store 里取。所以工厂必须可重放——
 %%% 详见 beamai_agui_thread 模块头。
 %%%
+%%% == 确认暂停（beamai 2.2.0，`interrupt_type = confirmation`）==
+%%%
+%%% 工具标了 `requires_confirmation`（或命中 agent 的 `confirmation` 配置）时，上游
+%%% 在执行本批**任何**调用之前整批停下，待确认的可能不止一个。这里把它摊成
+%%% **每个待确认调用一条** AG-UI interrupt（`id` = tool-call id），续跑时把
+%%% `resume[]` 逐条翻成上游的决策 map，走 `stream_resume(Agent, confirm,
+%%% #{decisions => …})`（即流式的 `beamai_agent:confirm/3`）。**少答一条就整次
+%%% 不认**：回 `RUN_ERROR(code = missing_decisions)`，消息里列出缺的 interrupt id，
+%%% 暂停原样保留 —— 与上游 `{error, {missing_decisions, Ids}}` 同一口径。
+%%% 详见 resume_confirmation/6。
+%%%
 %%% == 前端工具 ==
 %%%
 %%% `RunAgentInput.tools` 由 runtime 挂成 agent 的 `interrupt_tools`（见
@@ -145,6 +156,15 @@ fresh_run(Input, Factory, Emitter, PromptState, Opts) ->
 %%====================================================================
 
 resume_run(Input, Factory, Emitter, PromptState, Snapshot, Opts) ->
+    case beamai_agui_thread:confirmation_calls(Snapshot) of
+        {ok, Pending} ->
+            resume_confirmation(Input, Factory, Emitter, PromptState, Pending, Opts);
+        none ->
+            resume_single(Input, Factory, Emitter, PromptState, Snapshot, Opts)
+    end.
+
+%% @private 单个被中断调用（审批 / 前端工具 / ask-user）的续跑
+resume_single(Input, Factory, Emitter, PromptState, Snapshot, Opts) ->
     PendingId = beamai_agui_thread:pending_tool_call_id(Snapshot),
     Kind = pending_kind(Input, Snapshot),
     case beamai_agui_types:resume_input(Input, PendingId) of
@@ -161,6 +181,78 @@ resume_run(Input, Factory, Emitter, PromptState, Snapshot, Opts) ->
                            beamai_agent:stream_resume(Agent, Decision, Payload)
                        end, PromptState, Opts)
     end.
+
+%% @private 确认暂停的续跑：每个待确认调用都要有一个决定
+%%
+%% `resume[]` 里 `interruptId` 对得上待确认调用的条目逐条翻成上游决策
+%% （`approve` / `{approve, Args}` / `reject` / `{reject, Note}`，见
+%% beamai_agui_types:confirmation_resume/2）。
+%%
+%% == 缺了怎么办 ==
+%%
+%% **不替人做决定**：缺一条（或某条认不出是批准还是拒绝）就回 RUN_ERROR，
+%% `code` = `missing_decisions` / `invalid_decisions`，消息里列出是哪几个
+%% interrupt id，暂停原样留在 store 里，客户端补齐再来一次即可。把缺的当成拒绝
+%% 看似省事，但客户端多半只是漏发了一条 —— 悄悄拒掉一个人还没看过的调用，跟
+%% 悄悄批准一样是把意思安到别人头上。
+%%
+%% 没有任何条目对得上 id 时，退回旧的整批写法：一条不带 id 的 `resume[]` 或
+%% `forwardedProps.resume`，决定是 `approved` / `rejected` 就对全部待确认调用
+%% 生效（上游原生支持）。
+%%
+%% 被拒的调用不会经过 on_tool_result（上游直接合成拒绝结果），所以它们的
+%% `TOOL_CALL_RESULT` 在这里先补上；批准的由上游执行时照常发出。
+resume_confirmation(Input, Factory, Emitter, PromptState, Pending, Opts) ->
+    Ids = [Id || {Id, _Name, _Args} <- [beamai_tool:parse_tool_call(TC) || TC <- Pending]],
+    case beamai_agui_types:confirmation_resume(Input, Ids) of
+        {error, Reason} ->
+            decision_error(Emitter, Reason);
+        {ok, Decisions} ->
+            ok = emit_confirmation_results(Emitter, Ids, fun(Id) -> maps:get(Id, Decisions) end),
+            with_agent(Input, Factory, Emitter,
+                       fun(Agent) ->
+                           beamai_agent:stream_resume(Agent, confirm,
+                                                      #{decisions => Decisions})
+                       end, PromptState, Opts);
+        {bulk, Decision, Payload} ->
+            Bulk = case Decision of
+                <<"approved">> -> approve;
+                _ -> {reject, maps:get(message, Payload, undefined)}
+            end,
+            ok = emit_confirmation_results(Emitter, Ids, fun(_) -> Bulk end),
+            with_agent(Input, Factory, Emitter,
+                       fun(Agent) -> beamai_agent:stream_resume(Agent, Decision, Payload) end,
+                       PromptState, Opts)
+    end.
+
+%% @private 被拒的待确认调用：补一条 TOOL_CALL_RESULT（批准的等上游执行完再发）
+emit_confirmation_results(Emitter, Ids, DecisionOf) ->
+    lists:foreach(
+      fun(Id) ->
+          case DecisionOf(Id) of
+              reject -> emit_tool_result(Emitter, Id, reject_text(#{}));
+              {reject, Note} -> emit_tool_result(Emitter, Id, reject_text(#{message => Note}));
+              _ -> ok
+          end
+      end, Ids).
+
+emit_tool_result(Emitter, ToolCallId, Content) ->
+    beamai_agui_emitter:emit(
+      Emitter, beamai_agui_event:tool_call_result(
+                 beamai_id:gen_id(<<"msg">>), ToolCallId, Content)).
+
+%% @private 决策不齐 → RUN_ERROR，`code` 可供客户端判别，消息里列出 interrupt id
+decision_error(Emitter, {Code, Ids}) when Code =:= missing_decisions;
+                                          Code =:= invalid_decisions ->
+    What = case Code of
+        missing_decisions -> <<"missing resume decisions for interrupt ids: ">>;
+        invalid_decisions -> <<"resume decisions must be approved or rejected for interrupt ids: ">>
+    end,
+    beamai_agui_emitter:run_error(
+      Emitter, iolist_to_binary([What, lists:join(<<", ">>, Ids)]),
+      atom_to_binary(Code, utf8));
+decision_error(Emitter, Reason) ->
+    beamai_agui_emitter:run_error(Emitter, Reason).
 
 %% @private 这次暂停在等的是**审批**还是**前端工具的执行结果**
 %%
@@ -248,12 +340,8 @@ emit_resume_result(_Emitter, undefined, _Kind, _Decision, _Payload) ->
     ok;
 emit_resume_result(Emitter, ToolCallId, Kind, Decision, Payload) ->
     case human_result(Kind, Decision, Payload) of
-        undefined ->
-            ok;
-        Content ->
-            beamai_agui_emitter:emit(
-              Emitter, beamai_agui_event:tool_call_result(
-                         beamai_id:gen_id(<<"msg">>), ToolCallId, Content))
+        undefined -> ok;
+        Content -> emit_tool_result(Emitter, ToolCallId, Content)
     end.
 
 %% 与上游 beamai_agent_interrupt:resume_action/3 的决策关键词保持一致
@@ -425,8 +513,14 @@ finish(Input, Emitter, {interrupt, Info, _State}) ->
     %% 曾经这里还并发一条 `CUSTOM(interrupt)` 作为"我们先于协议实现的那份"。
     %% 已经去掉：同一件事发两遍，接入方看日志会以为是两件事，而且两份**总有一天
     %% 会不同步** —— 两个真相店从来只是麻烦的来源。
-    beamai_agui_emitter:run_interrupted(Emitter, [beamai_agui_event:interrupt(
-                                                    interrupt_spec(Input, Emitter, Info))]);
+    beamai_agui_emitter:run_interrupted(
+      Emitter, [beamai_agui_event:interrupt(Spec)
+                || Spec <- interrupt_specs(Input, Emitter, Info)]);
+finish(_Input, Emitter, {error, {missing_decisions, _} = Reason}) ->
+    %% 上游的校验（runtime 已先校验过，这里只在两边口径不一时兜底）
+    decision_error(Emitter, Reason);
+finish(_Input, Emitter, {error, {invalid_decisions, _} = Reason}) ->
+    decision_error(Emitter, Reason);
 finish(_Input, Emitter, {error, Reason}) ->
     beamai_agui_emitter:run_error(Emitter, Reason).
 
@@ -435,7 +529,33 @@ finish(_Input, Emitter, {error, Reason}) ->
 result_of(Result) ->
     #{<<"content">> => maps:get(content, Result, null)}.
 
-usage_of(Result) -> maps:get(usage, Result, undefined).
+%% beamai 2.2.0 起 `usage` 只是**最后一次** LLM 调用，`total_usage` 才是整个
+%% run（含工具循环里的每一轮）的累计 —— RUN_FINISHED.usage 要的是后者。
+%% 老上游没有 `total_usage`，退回 `usage`。
+usage_of(Result) ->
+    case maps:get(total_usage, Result, undefined) of
+        Total when is_map(Total), map_size(Total) > 0 -> Total;
+        _ -> maps:get(usage, Result, undefined)
+    end.
+
+%% @private `RUN_FINISHED.outcome.interrupts[]` 的全部条目
+%%
+%% 确认暂停（beamai 2.2.0）整批停下、可能有多个待确认调用：**每个一条**，
+%% `id` = 那次调用的 tool-call id，客户端逐条在 `resume[]` 里答复。上游把它们以
+%% 中性形状 `#{id, name, arguments}` 放在 `Info.pending_tool_calls` 里 ——
+%% `interrupted_tool_call` 只是其中第一个，不能拿它代表整批。
+%%
+%% 其余暂停只有一个被中断的调用，照旧一条。
+interrupt_specs(Input, _Emitter, #{interrupt_type := confirmation,
+                                   pending_tool_calls := [_ | _] = Pending}) ->
+    [tool_interrupt_spec(Input, <<"confirmation">>, TC) || TC <- Pending];
+interrupt_specs(Input, Emitter, Info) ->
+    [interrupt_spec(Input, Emitter, Info)].
+
+tool_interrupt_spec(Input, Reason, TC) ->
+    {Id, Name, Args} = beamai_tool:parse_tool_call(TC),
+    #{id => Id, reason => Reason, tool_call_id => Id,
+      tool_name => Name, args => Args, kind => kind_of(Input, Name)}.
 
 %% @private `RUN_FINISHED.outcome.interrupts[]` 那一条的原料
 %%
@@ -449,9 +569,7 @@ interrupt_spec(Input, Emitter, Info) ->
     Reason = atom_to_binary(maps:get(interrupt_type, Info, paused), utf8),
     case maps:get(interrupted_tool_call, Info, undefined) of
         TC when is_map(TC) ->
-            {Id, Name, Args} = beamai_tool:parse_tool_call(TC),
-            #{id => Id, reason => Reason, tool_call_id => Id,
-              tool_name => Name, args => Args, kind => kind_of(Input, Name)};
+            tool_interrupt_spec(Input, Reason, TC);
         _ ->
             #{id => <<(run_id_of(Emitter))/binary, "-interrupt">>, reason => Reason,
               kind => approval}

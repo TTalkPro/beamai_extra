@@ -11,7 +11,7 @@
 -export([parse_run_input/1]).
 -export([thread_id/1, run_id/1, parent_run_id/1, messages/1, tools/1, state/1]).
 -export([resume/1, forwarded_props/1]).
--export([agent_name/1, last_user_message/1, resume_input/2]).
+-export([agent_name/1, last_user_message/1, resume_input/2, confirmation_resume/2]).
 -export([context_prompt/1, state_prompt/1, content_to_text/1,
          frontend_tool_names/1]).
 
@@ -163,6 +163,55 @@ resume_input(Input, PendingToolCallId) ->
             case explicit_resume(Input) of
                 {ok, _D, _P} = Explicit -> Explicit;
                 none -> implicit_resume(Input, PendingToolCallId)
+            end
+    end.
+
+%% @doc 确认暂停（多个待确认调用）的答复 → 上游 `beamai_agent:confirm/3` 的决策 map
+%%
+%% 返回：
+%%
+%% - `{ok, #{ToolCallId => approve | {approve, Args} | reject | {reject, Note}}}` ——
+%%   `resume[]` 里有条目的 `interruptId` 对得上待确认调用，且**每个**待确认调用都
+%%   有一条认得出的决定；
+%% - `{error, {missing_decisions, Ids}}` —— 有对得上 id 的条目，但缺了这几个；
+%%   或者一条都对不上、也没有整批决定（下面那种）—— 此时 Ids 是全部待确认 id；
+%% - `{error, {invalid_decisions, Ids}}` —— 这几条既不是批准也不是拒绝
+%%   （确认暂停只认这两种，不认 `reply` / 自由文本）；
+%% - `{bulk, <<"approved">> | <<"rejected">>, Payload}` —— 一条 id 都没对上，但
+%%   请求带了**整批**决定（一条不带 id 的 `resume[]`，或 `forwardedProps.resume`），
+%%   对全部待确认调用生效 —— 老客户端的写法，上游原生支持。
+%%
+%% 每条的决定取法同 resume_input/2（`payload.decision` → `decision` → 决策词式的
+%% `status`）；批准时 `payload.args`（map）替换那次调用的参数，拒绝时
+%% `payload.message` 作为理由交给模型。
+-spec confirmation_resume(run_input(), [binary()]) ->
+    {ok, #{binary() => term()}}
+  | {bulk, binary(), map()}
+  | {error, {missing_decisions | invalid_decisions, [binary()]}}.
+confirmation_resume(Input, PendingIds) ->
+    Entries = [E || E <- resume(Input), is_map(E)],
+    %% 同一 id 带了多条时第一条为准（与 matching_resume/2 一致）
+    ById = lists:foldl(fun(E, Acc) ->
+                           Id = resume_id(E),
+                           case lists:member(Id, PendingIds) andalso
+                                not maps:is_key(Id, Acc) of
+                               true -> Acc#{Id => E};
+                               false -> Acc
+                           end
+                       end, #{}, Entries),
+    case map_size(ById) of
+        0 ->
+            bulk_confirmation(Input, PendingIds);
+        _ ->
+            case [Id || Id <- PendingIds, not maps:is_key(Id, ById)] of
+                [] ->
+                    Decided = [{Id, confirm_decision(maps:get(Id, ById))} || Id <- PendingIds],
+                    case [Id || {Id, invalid} <- Decided] of
+                        [] -> {ok, maps:from_list(Decided)};
+                        Bad -> {error, {invalid_decisions, Bad}}
+                    end;
+                Missing ->
+                    {error, {missing_decisions, Missing}}
             end
     end.
 
@@ -348,6 +397,45 @@ first_of(Map, Keys) ->
     case [V || K <- Keys, (V = maps:get(K, Map, undefined)) =/= undefined] of
         [V | _] -> V;
         [] -> undefined
+    end.
+
+%% @private 一条 `resume[]` → 一个确认决策（认不出 → invalid）
+confirm_decision(Entry) ->
+    Payload = resume_payload(first_of(Entry, [<<"payload">>, <<"value">>])),
+    case resume_decision(Entry, Payload) of
+        <<"approved">> ->
+            case maps:get(args, Payload, undefined) of
+                Args when is_map(Args) -> {approve, Args};
+                _ -> approve
+            end;
+        <<"rejected">> ->
+            case maps:get(message, Payload, undefined) of
+                Note when is_binary(Note), Note =/= <<>> -> {reject, Note};
+                _ -> reject
+            end;
+        _ ->
+            invalid
+    end.
+
+%% @private 没有按 id 的答复时，看请求是不是带了整批的批准 / 拒绝
+%%
+%% 只认 `resume[]` 里**唯一一条不带 id** 的条目与 `forwardedProps.resume` ——
+%% 不认最后一条 user 消息：续跑请求通常会把整段 messages 重发一遍，那条
+%% "go" 不是人对这批调用的决定。
+bulk_confirmation(Input, PendingIds) ->
+    Candidate = case protocol_resume(Input, undefined) of
+        {ok, _, _} = P -> P;
+        none -> explicit_resume(Input)
+    end,
+    case Candidate of
+        {ok, D, Payload} ->
+            case decision_word(D) of
+                <<"approved">> = W -> {bulk, W, Payload};
+                <<"rejected">> = W -> {bulk, W, Payload};
+                _ -> {error, {missing_decisions, PendingIds}}
+            end;
+        none ->
+            {error, {missing_decisions, PendingIds}}
     end.
 
 %% @private forwardedProps.resume

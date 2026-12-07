@@ -113,6 +113,15 @@ end.
 执行器在独立进程里跑：崩溃 → `FAILED`；`CancelTask` 会杀掉它。
 任务处于 `WORKING`（执行器还在跑）时再发消息返回 UnsupportedOperation。
 
+**HITL agent 要自己写执行器。** 缺省执行器每条消息新建一个 agent 跑
+`beamai_agent:run/2`，不留状态。agent 停在中断上（`interrupt_tools`、`on_tool_call`
+返回 interrupt、beamai 2.2.0 的工具确认 `requires_confirmation` / `confirmation`）时它
+续不了跑，返回 `{error, {agent_interrupted, InterruptType}}`，任务置 `FAILED` ——
+**不伪装成 `INPUT_REQUIRED`**，因为下一条消息会从头新建 agent，接不上那次暂停。
+需要人在回路时请写自定义执行器：agent 配 `pause_store` 与 `conversation_id`
+（如取 `context_id`），中断时返回 `{input_required, Q}`，下一条消息到来时用
+`beamai_agent:resume/3`（确认暂停用 `beamai_agent:confirm/3`）续跑。
+
 ### 只回 Message
 
 ```erlang

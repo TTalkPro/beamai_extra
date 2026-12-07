@@ -129,8 +129,10 @@ records were never written).
 ### One full HITL round trip
 
 1. The agent stops to wait for a human → upstream persists the snapshot.
-2. The runtime emits `CUSTOM(interrupt)` (carrying `toolCallId` / `toolCallName` / `args`)
-   plus `RUN_FINISHED`, and this HTTP request ends.
+2. The runtime emits `RUN_FINISHED` + `outcome:"interrupt"` (one interrupt per interrupted
+   call, carrying `toolCallId` and `metadata.pendingTool`; for the multi-call confirmation
+   pause and its per-call `resume[]` answers see "确认暂停" in `apps/beamai_agui/README.md`),
+   and this HTTP request ends.
 3. What the frontend sees is a `TOOL_CALL_START/ARGS/END` with **no result** — that is
    the "waiting for you" state.
 4. The next request arrives, the runtime finds the pending pause and switches to resume.
