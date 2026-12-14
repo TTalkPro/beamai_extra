@@ -185,6 +185,8 @@ init([ThreadId]) ->
            buffer_size => env(buffer_size, ?DEFAULT_BUFFER_SIZE),
            subs => #{},
            run => undefined,
+           %% 已发终态、进程还没退干净的 run：pid → run（见 settle_run/1）
+           draining => #{},
            pending_start => undefined,
            awaiting => undefined,
            state => #{},
@@ -263,6 +265,10 @@ handle_cast(_Msg, State) ->
 %% run 进程收场（正常退出 / 崩溃 / 被 stop_run 杀掉）
 handle_info({'EXIT', Pid, Reason}, #{run := #{pid := Pid}} = State) ->
     {noreply, finish_run(Reason, State)};
+%% 终态早已发出并收账，这里只是那个进程真的退干净了
+handle_info({'EXIT', Pid, _Reason}, #{draining := Draining} = State)
+  when is_map_key(Pid, Draining) ->
+    {noreply, State#{draining => maps:remove(Pid, Draining)}};
 handle_info({'EXIT', _Pid, _Reason}, State) ->
     {noreply, State};
 
@@ -355,18 +361,40 @@ request_stop(#{pid := Pid}) ->
     true = exit(Pid, kill),
     ok.
 
-%% @private run 收场：没说完话的替它补一条终态事件，再看有没有 pending 的新 run
-finish_run(Reason, #{run := Run} = State) ->
+%% @private run 进程没发终态就退了（崩溃 / 被杀）：替它补一条终态事件
+%%
+%% 补的那条走 publish/3，于是和正常终态一样先经 settle_run/1 收账；这里只剩把
+%% 进程从 draining 里摘掉。
+finish_run(Reason, #{run := #{pid := Pid} = Run} = State) ->
     State1 = ensure_terminal(Reason, Run, State),
-    State2 = State1#{run => undefined, awaiting => reload_awaiting(State)},
-    case maps:get(pending_start, State2) of
+    State2 = case maps:get(run, State1) of
+                 #{pid := Pid} -> settle_run(State1);
+                 _ -> State1
+             end,
+    State2#{draining => maps:remove(Pid, maps:get(draining, State2))}.
+
+%% @private 终态一出，会话的账**先**收好，再扇出那条终态事件
+%%
+%% 订阅者被终态事件叫醒后完全可能立刻起下一轮 / 续跑 / 查状态。若此刻 `run` 还挂着
+%% （要等 run 进程的 `'EXIT'` 才清），它看到的就是 `running` / `{busy, RunId}`；
+%% 若 `awaiting` 还没从 pause_store 读回，暂停的 thread 看上去像 idle。所以：
+%%
+%% - `run` 清掉，那个 run 挪进 `draining`（按 pid）—— 之后到的 `'EXIT'` 认得它，
+%%   不会被当成陌生进程，也不会再补一条终态；
+%% - `awaiting` 立刻按 pause_store 重读（中断态在发终态之前已由上游落库）；
+%% - supersede 等着的新 run 此刻就起（旧的已经被杀，终态也已经有了）。
+settle_run(#{run := #{pid := Pid} = Run, draining := Draining} = State) ->
+    State1 = State#{run => undefined,
+                    draining => Draining#{Pid => Run#{terminal => true}},
+                    awaiting => reload_awaiting(State)},
+    case maps:get(pending_start, State1) of
         undefined ->
-            State2;
+            State1;
         {From, Input, Factory, Opts} ->
-            {Result, State3} = launch(Input, Factory, Opts,
-                                      State2#{pending_start => undefined}),
+            {Result, State2} = launch(Input, Factory, Opts,
+                                      State1#{pending_start => undefined}),
             gen_server:reply(From, Result),
-            State3
+            State2
     end.
 
 %% @private 一条 run 恰好一个终态事件，且它是最后一条 —— 崩溃/被杀也不能破这条
@@ -416,12 +444,15 @@ awaiting_call(TC) ->
 
 %% @private 取号 → 进缓冲 → 扇出。三件事在会话进程里一次做完，故订阅者不会
 %% 收到乱序的号，新订阅者也不会漏掉"重放完到注册完"之间的那几条。
+%%
+%% 记账（track/3）在扇出**之前**：终态事件一到订阅者手里，会话状态必须已经是
+%% 收场后的样子（见 settle_run/1）。
 publish(Event, RunId, State) ->
     Seq = maps:get(seq, State) + 1,
-    State1 = buffer_push(Seq, Event, State#{seq => Seq}),
+    State1 = track(Event, RunId, buffer_push(Seq, Event, State#{seq => Seq})),
     maps:foreach(fun(Ref, Pid) -> Pid ! {agui_event, Ref, Seq, Event} end,
                  maps:get(subs, State1)),
-    track(Event, RunId, State1).
+    State1.
 
 buffer_push(Seq, Event, #{buffer := Buffer, buffered := N, buffer_size := Cap} = State) ->
     Buffer1 = queue:in({Seq, Event}, Buffer),
@@ -433,13 +464,13 @@ buffer_push(Seq, Event, #{buffer := Buffer, buffered := N, buffer_size := Cap} =
             State#{buffer => Buffer1, buffered => N + 1}
     end.
 
-%% @private 顺手记账：终态标记、共享状态、消息账本
+%% @private 顺手记账：终态收场、共享状态、消息账本
 track(Event, RunId, State) ->
     State1 = track_message(Event, track_state(Event, State)),
     case beamai_agui_event:is_terminal(Event) of
         true ->
             case maps:get(run, State1) of
-                #{run_id := RunId} = Run -> State1#{run => Run#{terminal => true}};
+                #{run_id := RunId} -> settle_run(State1);
                 _ -> State1
             end;
         false ->

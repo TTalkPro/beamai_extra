@@ -218,6 +218,12 @@ AG-UI 的**非弃用**事件类型全部实现（`beamai_agui_event` 里各有�
 `message_id` 与 `tool_call_id` 都来自上游 `beamai_agent` 的回调 —— 没有它们
 就没法把 token 归到消息、把结果配回调用（并发工具下触发顺序不定）。
 
+**终态事件的次序**：会话的账**先**收好，再扇出终态事件（`settle_run/1`）。订阅者收到
+`RUN_FINISHED` 立刻起下一轮 / 续跑 / 查状态时，看到的已经是收场后的状态 —— 不会撞上
+`busy` / `running`，暂停的 thread 也不会在 `awaiting` 读回来之前被当成 idle。收场后 run
+进程还没退干净的那一小会儿，run 记在 `draining` 里（按 pid），随后到的 `'EXIT'` 认得它，
+不会误补一条终态。
+
 ## HITL：一次 run 跨两个请求
 
 agent 停下来等人（`interrupt_tools` 命中、`on_tool_call` 返回

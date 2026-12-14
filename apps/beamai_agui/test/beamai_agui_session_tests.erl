@@ -49,7 +49,11 @@ session_test_() ->
       {"supersede：新的顶掉旧的", fun supersede_replaces_running/0},
       {"STATE_SNAPSHOT + DELTA 折出当前 state", fun state_is_folded/0},
       {"消息账本：从事件流折出 AG-UI 消息", fun messages_are_folded/0},
-      {"订阅者进程没了不影响 run", fun dead_subscriber_is_dropped/0}]}.
+      {"订阅者进程没了不影响 run", fun dead_subscriber_is_dropped/0},
+      {"终态到手时会话已收场：立刻查状态 / 起下一轮看到 idle",
+       fun state_settled_before_terminal_event/0},
+      {"暂停终态到手时 awaiting 已就位，立刻续跑不碰 busy",
+       fun awaiting_settled_before_interrupt_event/0}]}.
 
 %%====================================================================
 %% 被测 agent
@@ -385,4 +389,131 @@ messages_are_folded() ->
     after
         meck:unload(beamai_chat_model),
         beamai_agui_sessions:forget(<<"s-ledger">>)
+    end.
+
+%%====================================================================
+%% 终态先收账，后扇出
+%%
+%% 订阅者被终态事件叫醒后立刻起下一轮 / 续跑 / 查状态，是聊天 UI 的常态。若会话
+%% 要等 run 进程的 'EXIT' 才清 `run`，这一刻看到的就是 `running` / `{busy, RunId}`。
+%% 用例把 run 进程在发完终态之后**拖住**一会儿（`beamai_agui_emitter:close/1`
+%% 延后返回），让那个窗口稳定可见。
+%%====================================================================
+
+%% @private run 进程发完终态后再活 Ms 毫秒
+linger_after_terminal(Ms) ->
+    meck:new(beamai_agui_emitter, [passthrough]),
+    meck:expect(beamai_agui_emitter, close,
+                fun(E) -> R = meck:passthrough([E]), timer:sleep(Ms), R end),
+    ok.
+
+state_settled_before_terminal_event() ->
+    Thread = <<"s-settled">>,
+    ok = mock_fast(),
+    ok = linger_after_terminal(500),
+    try
+        {ok, S} = beamai_agui_sessions:ensure(Thread),
+        {started, <<"r1">>, Since} =
+            beamai_agui_session:start_run(S, input(Thread, <<"r1">>), factory()),
+        {ok, Ref, Replay, _} = beamai_agui_session:subscribe(S, Since),
+        First = Replay ++ collect_until_terminal(Ref),
+        ?assertEqual(<<"RUN_FINISHED">>, lists:last(types(First))),
+        %% 被终态叫醒的那一刻：会话已经是 idle（r1 的进程其实还活着）
+        Status = beamai_agui_session:status(S),
+        ?assertEqual(idle, maps:get(state, Status)),
+        ?assertEqual(undefined, maps:get(run_id, Status)),
+        %% 立刻起下一轮：不该碰 {busy, <<"r1">>}
+        ?assertMatch({started, <<"r2">>, _},
+                     beamai_agui_session:start_run(S, input(Thread, <<"r2">>), factory())),
+        Second = collect_until_terminal(Ref),
+        ?assertEqual(<<"RUN_STARTED">>, hd(types(Second))),
+        ?assertEqual(<<"RUN_FINISHED">>, lists:last(types(Second))),
+        %% r1 的 'EXIT' 晚到：认得它，不再补终态、不误伤 r2；号依旧连续
+        ?assertEqual(no_more, next_event(Ref, 1500)),
+        All = First ++ Second,
+        ?assertEqual(lists:seq(hd(seqs(All)), lists:last(seqs(All))), seqs(All)),
+        ?assertEqual(idle, maps:get(state, beamai_agui_session:status(S)))
+    after
+        meck:unload(beamai_agui_emitter),
+        meck:unload(beamai_chat_model),
+        beamai_agui_sessions:forget(Thread)
+    end.
+
+awaiting_settled_before_interrupt_event() ->
+    Thread = <<"s-settled-pause">>,
+    {ok, Store} = beamai_pause_store_ets:start_link(beamai_agui_thread:store_name()),
+    ok = mock_interrupt(),
+    ok = linger_after_terminal(500),
+    try
+        {ok, S} = beamai_agui_sessions:ensure(Thread),
+        {started, <<"r1">>, Since} =
+            beamai_agui_session:start_run(S, input(Thread, <<"r1">>), interrupt_factory()),
+        {ok, Ref, Replay, _} = beamai_agui_session:subscribe(S, Since),
+        Events = Replay ++ collect_until_terminal(Ref),
+        {_, Last} = lists:last(Events),
+        ?assertEqual(<<"interrupt">>, maps:get(<<"type">>, maps:get(<<"outcome">>, Last))),
+        %% 被暂停终态叫醒的那一刻：会话已经知道在等哪次调用
+        Status = beamai_agui_session:status(S),
+        ?assertEqual(awaiting_resume, maps:get(state, Status)),
+        ?assertMatch(#{tool_call_id := <<"ask1">>}, maps:get(awaiting, Status)),
+        %% 立刻续跑：不该碰 busy
+        {ok, Resume} = beamai_agui_types:parse_run_input(
+                         #{<<"threadId">> => Thread, <<"runId">> => <<"r2">>,
+                           <<"messages">> => [#{<<"role">> => <<"user">>,
+                                                <<"content">> => <<"go">>}],
+                           <<"resume">> => [#{<<"interruptId">> => <<"ask1">>,
+                                              <<"status">> => <<"reply">>,
+                                              <<"payload">> => #{<<"message">> => <<"yes">>}}]}),
+        ?assertMatch({started, <<"r2">>, _},
+                     beamai_agui_session:start_run(S, Resume, interrupt_factory())),
+        Second = collect_until_terminal(Ref),
+        ?assertEqual(<<"RUN_FINISHED">>, lists:last(types(Second))),
+        ?assertEqual(none, beamai_agui_thread:pending(Thread))
+    after
+        meck:unload(beamai_agui_emitter),
+        meck:unload(beamai_chat_model),
+        beamai_agui_sessions:forget(Thread),
+        unlink(Store),
+        ok = stop_proc(Store)
+    end.
+
+%% @private 首轮请求人类介入（ask_human），之后给最终答案
+mock_interrupt() ->
+    CC = counters:new(1, []),
+    meck:new(beamai_chat_model, [passthrough]),
+    meck:expect(beamai_chat_model, stream_chat,
+        fun(_Config, _Messages, _RawCb, _Opts) ->
+            counters:add(CC, 1, 1),
+            case counters:get(CC, 1) of
+                1 ->
+                    {ok, beamai_chat_response:new(
+                        #{content => null,
+                          tool_calls => [#{id => <<"ask1">>, type => <<"function">>,
+                                           function => #{name => <<"ask_human">>,
+                                                         arguments => <<"{}">>}}],
+                          finish_reason => <<"tool_calls">>})};
+                _ ->
+                    {ok, beamai_chat_response:new(
+                        #{content => <<"done">>, finish_reason => <<"stop">>})}
+            end
+        end),
+    ok.
+
+interrupt_factory() ->
+    fun(_Input, RuntimeCfg) ->
+        K = beamai_chat_client:add_chat_model(beamai_chat_client:new(),
+                                              beamai_chat_model:create(mock, #{})),
+        beamai_agent:new(maps:merge(
+            #{chat_client => K, memory => false,
+              interrupt_tools => [#{name => <<"ask_human">>,
+                                    description => <<"ask the human">>,
+                                    parameters => #{}}]},
+            RuntimeCfg))
+    end.
+
+next_event(Ref, Timeout) ->
+    receive
+        {agui_event, Ref, Seq, Event} -> {Seq, Event}
+    after Timeout ->
+        no_more
     end.
