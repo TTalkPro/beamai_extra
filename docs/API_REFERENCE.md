@@ -19,6 +19,7 @@
 - [beamai_a2a - A2A 协议](#beamai_a2a---a2a-协议)
 - [beamai_mcp - MCP 协议](#beamai_mcp---mcp-协议)
 - [beamai_rag - RAG 功能](#beamai_rag---rag-功能)
+- [beamai_policy - 上层运行策略](#beamai_policy---上层运行策略)
 
 ---
 
@@ -1170,8 +1171,8 @@ Model Context Protocol 实现。
 
 ```erlang
 %% 连接 MCP 服务器
--spec connect(config()) -> {ok, client()} | {error, term()}.
-beamai_mcp_client:connect(Config).
+-spec start_link(config()) -> {ok, pid()} | {error, term()}.
+beamai_mcp_client:start_link(Config).
 
 Config = #{
     transport => stdio | http | sse,
@@ -1179,17 +1180,25 @@ Config = #{
     url => binary()                      %% http/sse: URL
 }.
 
+%% 握手
+-spec initialize(pid()) -> {ok, map()} | {error, term()}.
+beamai_mcp_client:initialize(Client).
+
 %% 列出工具
--spec list_tools(client()) -> {ok, [tool()]} | {error, term()}.
+-spec list_tools(pid()) -> {ok, [tool()]} | {error, term()}.
 beamai_mcp_client:list_tools(Client).
 
 %% 调用工具
--spec call_tool(client(), binary(), map()) -> {ok, result()} | {error, term()}.
+-spec call_tool(pid(), binary(), map()) -> {ok, result()} | {error, term()}.
 beamai_mcp_client:call_tool(Client, ToolName, Args).
 
 %% 列出资源
--spec list_resources(client()) -> {ok, [resource()]} | {error, term()}.
+-spec list_resources(pid()) -> {ok, [resource()]} | {error, term()}.
 beamai_mcp_client:list_resources(Client).
+
+%% Skills 扩展（SEP-2640）
+-spec list_skills(pid()) -> {ok, [map()]} | {error, term()}.
+beamai_mcp_client:list_skills(Client).
 ```
 
 ### 服务端
@@ -1206,6 +1215,95 @@ beamai_mcp_server:register_tool(Server, Tool).
 %% 注册资源
 -spec register_resource(pid(), resource_def()) -> ok.
 beamai_mcp_server:register_resource(Server, Resource).
+```
+
+---
+
+## beamai_policy - 上层运行策略
+
+Agent 上层策略 filter。完整说明见
+[apps/beamai_policy/README.md](../apps/beamai_policy/README.md)。
+
+### 上下文压缩
+
+```erlang
+%% 压缩 filter（挂在 ChatClient 的 filters 里）
+-spec filter(map()) -> beamai_filter().
+beamai_policy_compaction:filter(Opts).
+
+%% 摘要器（用 LLM 配置生成摘要）
+-spec chat_model_summarizer(map()) -> fun((binary()) -> binary() | undefined).
+beamai_policy_compaction:chat_model_summarizer(LlmConfig).
+
+%% 纯函数：安全切点、微压缩、丢最老
+-spec forbidden_cuts([map()]) -> map().
+beamai_policy_compaction:forbidden_cuts(Msgs).
+
+-spec find_safe_cut([map()], non_neg_integer(), map()) -> non_neg_integer() | undefined.
+beamai_policy_compaction:find_safe_cut(Msgs, 0, Budget).
+
+-spec compact([map()], non_neg_integer(), map()) -> map().
+beamai_policy_compaction:compact(Msgs, Threshold, Opts).
+```
+
+### 工具结果截断
+
+```erlang
+%% 截断 filter（around_tool）
+-spec filter(map()) -> beamai_filter().
+beamai_policy_tool_output:filter(Opts).
+
+%% 读回被截断全文的工具（挂到 ChatClient 的 tools 上）
+-spec read_tool(map()) -> beamai_tool().
+beamai_policy_tool_output:read_tool(KvHandle).
+
+%% 纯函数：头尾保留、中段截断
+-spec truncate_middle(binary(), pos_integer()) -> binary().
+beamai_policy_tool_output:truncate_middle(Content, MaxChars).
+```
+
+### 并发准入
+
+```erlang
+%% 起票据池（缺省每键 8 张票），宿主自己持有
+-spec start_link(map()) -> {ok, pid()} | {error, term()}.
+beamai_policy_admission:start_link(#{permits => 8}).
+
+%% 准入 filter
+-spec filter(pid(), map()) -> beamai_filter().
+beamai_policy_admission:filter(Pool, #{timeout => 30000});
+
+%% 取票 / 还票 / 观测
+-spec acquire(pid(), binary(), timeout()) -> {ok, permit()} | {error, term()}.
+beamai_policy_admission:acquire(Pool, Key, Timeout).
+
+-spec release(pid(), permit()) -> ok.
+beamai_policy_admission:release(Pool, Permit).
+
+%% 限流快照
+-spec parse_rate_limit(map()) -> map() | undefined.
+beamai_policy_admission:parse_rate_limit(ResponseMetadata).
+```
+
+### 审批与守卫
+
+```erlang
+%% 审批 filter（同步）/ HITL 确认 / 旧接口
+-spec filter(map()) -> beamai_filter().
+beamai_policy_approval:filter(#{policy => Policy, approver => Approver}).
+
+-spec confirmation(map()) -> map().
+beamai_policy_approval:confirmation(#{policy => Policy, scope => Scope}).
+
+-spec approve_fun(map()) -> fun((map()) -> map()).
+beamai_policy_approval:approve_fun(#{approver => Approver}).
+
+%% 失败保护与死循环提醒
+-spec filter(map()) -> beamai_filter().
+beamai_policy_tool_guard:filter(#{repeat_limit => 3}).
+
+-spec filter(map()) -> beamai_filter().
+beamai_policy_dead_loop:filter(#{window => 6}).
 ```
 
 ---
@@ -1392,3 +1490,4 @@ Reranker = beamai_rag_reranker:new(#{provider => cohere, api_key => Key}),
   - [beamai_a2a](../apps/beamai_a2a/README.md)
   - [beamai_mcp](../apps/beamai_mcp/README.md)
   - [beamai_rag](../apps/beamai_rag/README.md)
+  - [beamai_policy](../apps/beamai_policy/README.md)

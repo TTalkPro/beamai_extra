@@ -108,7 +108,7 @@ Provides the foundational capabilities of the framework:
 | `beamai_http` | HTTP client wrapper |
 | `beamai_memory` | Memory and checkpoint management |
 
-### Service Layer (beamai_llm, beamai_tools, beamai_rag, beamai_a2a, beamai_mcp)
+### Service Layer (beamai_llm, beamai_tools, beamai_rag, beamai_a2a, beamai_mcp, beamai_policy)
 
 Provides core AI-related services:
 
@@ -119,6 +119,7 @@ Provides core AI-related services:
 | `beamai_rag` | Vector embedding and retrieval-augmented generation |
 | `beamai_a2a` | Agent-to-Agent communication protocol |
 | `beamai_mcp` | Model Context Protocol implementation |
+| `beamai_policy` | Upper-layer runtime policies: context compaction, tool-output truncation, admission control, approval, failure protection |
 
 ### Application Layer (beamai_agent, beamai_deepagent)
 

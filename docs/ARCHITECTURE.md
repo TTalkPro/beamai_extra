@@ -130,6 +130,7 @@ BeamAI Extra 是一个基于 Erlang/OTP 的高性能 AI Agent 扩展框架，采
 | `beamai_rag` | 向量嵌入和检索增强生成 |
 | `beamai_a2a` | Agent-to-Agent 通信协议 |
 | `beamai_mcp` | Model Context Protocol 实现 |
+| `beamai_policy` | 上层运行策略：上下文压缩、工具结果截断、并发准入、审批、失败保护 |
 
 ### 应用层 (本项目)
 
@@ -762,6 +763,7 @@ put(State, Namespace, Key, Value) ->
 - [beamai_a2a](../apps/beamai_a2a/README.md) - A2A 协议
 - [beamai_mcp](../apps/beamai_mcp/README.md) - MCP 协议
 - [beamai_rag](../apps/beamai_rag/README.md) - RAG 功能
+- [beamai_policy](../apps/beamai_policy/README.md) - 上层运行策略
 
 ### 外部依赖文档
 - [BeamAI 核心库](https://github.com/TTalkPro/beamai) - 核心框架文档

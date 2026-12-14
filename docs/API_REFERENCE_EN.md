@@ -19,6 +19,7 @@ This document provides the main API reference for each module of the BeamAI Fram
 - [beamai_a2a - A2A Protocol](#beamai_a2a---a2a-protocol)
 - [beamai_mcp - MCP Protocol](#beamai_mcp---mcp-protocol)
 - [beamai_rag - RAG Functionality](#beamai_rag---rag-functionality)
+- [beamai_policy - Upper-layer Runtime Policies](#beamai_policy---upper-layer-runtime-policies)
 
 ---
 
@@ -1027,8 +1028,8 @@ Model Context Protocol implementation.
 
 ```erlang
 %% Connect to MCP server
--spec connect(config()) -> {ok, client()} | {error, term()}.
-beamai_mcp_client:connect(Config).
+-spec start_link(config()) -> {ok, pid()} | {error, term()}.
+beamai_mcp_client:start_link(Config).
 
 Config = #{
     transport => stdio | http | sse,
@@ -1045,8 +1046,12 @@ beamai_mcp_client:list_tools(Client).
 beamai_mcp_client:call_tool(Client, ToolName, Args).
 
 %% List resources
--spec list_resources(client()) -> {ok, [resource()]} | {error, term()}.
+-spec list_resources(pid()) -> {ok, [resource()]} | {error, term()}.
 beamai_mcp_client:list_resources(Client).
+
+%% Skills extension (SEP-2640)
+-spec list_skills(pid()) -> {ok, [map()]} | {error, term()}.
+beamai_mcp_client:list_skills(Client).
 ```
 
 ### Server
@@ -1210,6 +1215,95 @@ Reranker = beamai_rag_reranker:new(#{provider => cohere, api_key => Key}),
 
 ---
 
+## beamai_policy - Upper-layer Runtime Policies
+
+Policy filters for agents. Full details in
+[apps/beamai_policy/README_EN.md](../apps/beamai_policy/README_EN.md).
+
+### Context compaction
+
+```erlang
+%% Compaction filter (mount it in the ChatClient's filters)
+-spec filter(map()) -> beamai_filter().
+beamai_policy_compaction:filter(Opts).
+
+%% Summarizer backed by an LLM config
+-spec chat_model_summarizer(map()) -> fun((binary()) -> binary() | undefined).
+beamai_policy_compaction:chat_model_summarizer(LlmConfig).
+
+%% Pure functions: safe cuts, micro-compaction, drop oldest
+-spec forbidden_cuts([map()]) -> map().
+beamai_policy_compaction:forbidden_cuts(Msgs).
+
+-spec find_safe_cut([map()], non_neg_integer(), map()) -> non_neg_integer() | undefined.
+beamai_policy_compaction:find_safe_cut(Msgs, 0, Budget).
+
+-spec compact([map()], non_neg_integer(), map()) -> map().
+beamai_policy_compaction:compact(Msgs, Threshold, Opts).
+```
+
+### Tool output truncation
+
+```erlang
+%% Truncation filter (around_tool)
+-spec filter(map()) -> beamai_filter().
+beamai_policy_tool_output:filter(Opts).
+
+%% Tool that reads the full text back (mount it on the ChatClient)
+-spec read_tool(map()) -> beamai_tool().
+beamai_policy_tool_output:read_tool(KvHandle).
+
+%% Pure function: keep head and tail, truncate the middle
+-spec truncate_middle(binary(), pos_integer()) -> binary().
+beamai_policy_tool_output:truncate_middle(Content, MaxChars).
+```
+
+### Admission control
+
+```erlang
+%% Start the permit pool (8 tickets per key by default); the host owns it
+-spec start_link(map()) -> {ok, pid()} | {error, term()}.
+beamai_policy_admission:start_link(#{permits => 8}).
+
+%% Admission filter
+-spec filter(pid(), map()) -> beamai_filter().
+beamai_policy_admission:filter(Pool, #{timeout => 30000});
+
+%% Acquire / release a permit
+-spec acquire(pid(), binary(), timeout()) -> {ok, permit()} | {error, term()}.
+beamai_policy_admission:acquire(Pool, Key, Timeout).
+
+-spec release(pid(), permit()) -> ok.
+beamai_policy_admission:release(Pool, Permit).
+
+%% Rate-limit snapshot
+-spec parse_rate_limit(map()) -> map() | undefined.
+beamai_policy_admission:parse_rate_limit(ResponseMetadata).
+```
+
+### Approval and guards
+
+```erlang
+%% Approval filter (synchronous) / HITL confirmation / legacy entry point
+-spec filter(map()) -> beamai_filter().
+beamai_policy_approval:filter(#{policy => Policy, approver => Approver}).
+
+-spec confirmation(map()) -> map().
+beamai_policy_approval:confirmation(#{policy => Policy, scope => Scope}).
+
+-spec approve_fun(map()) -> fun((map()) -> map()).
+beamai_policy_approval:approve_fun(#{approver => Approver}).
+
+%% Failure guard and dead-loop reminder
+-spec filter(map()) -> beamai_filter().
+beamai_policy_tool_guard:filter(#{repeat_limit => 3}).
+
+-spec filter(map()) -> beamai_filter().
+beamai_policy_dead_loop:filter(#{window => 6}).
+```
+
+---
+
 ## Error Handling
 
 All APIs return `{ok, Result}` or `{error, Reason}` format. Common error types:
@@ -1239,3 +1333,4 @@ All APIs return `{ok, Result}` or `{error, Reason}` format. Common error types:
   - [beamai_a2a](../apps/beamai_a2a/README.md)
   - [beamai_mcp](../apps/beamai_mcp/README.md)
   - [beamai_rag](../apps/beamai_rag/README.md)
+  - [beamai_policy](../apps/beamai_policy/README_EN.md)

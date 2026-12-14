@@ -6,11 +6,11 @@
 
 ## 上游 BeamAI
 
-上游依赖通过 `git_subdir` 引入，`rebar.config` 声明 `{tag, "v2.2.1"}`；
+上游依赖通过 `git_subdir` 引入，`rebar.config` 声明 `{tag, "v3.0.0"}`；
 实际构建以提交过的 `rebar.lock` 为准。当前三个上游应用都锁定在：
 
 ```text
-7cd2455c165918ce3e15aae6213f8441c6b61189
+9bbb3d03355844e840384606f426d91170b8521f
 ```
 
 只读校验：
@@ -60,5 +60,8 @@ examples 测试同样使用 Meck 1.2.0。
 | `beamai_a2a` | `beamai_core`, `beamai_agent` | `cowboy`（Cowboy HTTP 适配） |
 | `beamai_mcp` | `beamai_core` | `cowboy`（server HTTP）, `gun`（HTTP/SSE transport） |
 | `beamai_agui` | `beamai_core`, `beamai_agent` | `cowboy`（Cowboy HTTP 适配） |
+| `beamai_privacy` | `beamai_core` | —（脱敏内核可脱离 beamai 单独用） |
+| `beamai_sandbox` | —（只用 kernel / stdlib） | — |
+| `beamai_policy` | `beamai_core` | `beamai_llm`（摘要器调 chat model） |
 
 `optional_applications` 只表示可选运行时功能；构建发布时如需对应模块，应包含可选应用。

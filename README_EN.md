@@ -8,7 +8,7 @@ English | [中文](README.md)
 
 A high-performance AI Agent extension framework based on [BeamAI](https://github.com/TTalkPro/beamai), providing a complete Agent development toolkit.
 
-This project depends on the `v2.2.1` tag of the [BeamAI core library](https://github.com/TTalkPro/beamai) and includes the following extension features:
+This project depends on the `v3.0.0` tag of the [BeamAI core library](https://github.com/TTalkPro/beamai) and includes the following extension features:
 
 ## Features
 
@@ -40,6 +40,13 @@ This project depends on the `v2.2.1` tag of the [BeamAI core library](https://gi
 - **RAG**: Retrieval-Augmented Generation
   - Vector embeddings and similarity search
   - Text splitting
+
+- **Runtime policies (beamai_policy)**: upper-layer policy filters for agents
+  - Summarizing context compaction (micro-compact → summarize at a safe cut → drop oldest → resend on overflow)
+  - Tool-output head/tail truncation, full-text spill, `read_tool_output`
+  - Admission control (per-key permit pools, FIFO queue with timeout, rate-limit snapshots)
+  - Approval policies (declarative rules, session cache, approver chains, denial breaker)
+  - Failure protection and dead-loop reminders
 
 ## Quick Start
 
@@ -231,10 +238,17 @@ apps/
 │   ├── llama.cpp      # model-based recognizer (HTTP)
 │   └── Filter         # around_chat masking / restore + token-stream restore
 │
-└── beamai_sandbox/     # Command sandbox
-    ├── bwrap          # Linux bubblewrap
-    ├── Orchestrator   # approval -> sandbox -> denial detection -> retry
-    └── Tools          # sandboxed shell_execute and guarded file-tool paths
+├── beamai_sandbox/     # Command sandbox
+│   ├── bwrap          # Linux bubblewrap
+│   ├── Orchestrator   # approval -> sandbox -> denial detection -> retry
+│   └── Tools          # sandboxed shell_execute and guarded file-tool paths
+│
+└── beamai_policy/      # Upper-layer runtime policies
+    ├── Compaction     # summarizing context compaction
+    ├── Tool Output    # tool-output truncation and read-back
+    ├── Admission      # admission control and rate-limit snapshots
+    ├── Approval       # rules / session cache / denial breaker
+    └── Guard          # failure protection and dead-loop reminders
 ```
 
 ### Dependency Relationships
@@ -249,7 +263,7 @@ apps/
 │   Services Layer (Project Extensions)              │
 │  (beamai_tools, beamai_rag, beamai_a2a,            │
 │   beamai_mcp, beamai_agui, beamai_privacy,
-│   beamai_sandbox)                                   │
+│   beamai_sandbox, beamai_policy)                    │
 └────────────────┬───────────────────────────────────┘
                  │
 ┌────────────────┴───────────────────────────────────┐
@@ -260,7 +274,7 @@ apps/
 ```
 
 **Dependency Notes:**
-- This project depends on the `v2.2.1` tag of [BeamAI](https://github.com/TTalkPro/beamai) via `rebar.config`
+- This project depends on the `v3.0.0` tag of [BeamAI](https://github.com/TTalkPro/beamai) via `rebar.config`
 - Core functionality (ChatClient, LLM, SimpleAgent) is provided by BeamAI
 - This project focuses on protocol support (A2A, MCP, AG-UI), the tool system, RAG features, privacy masking, and command sandboxing
 
@@ -465,6 +479,7 @@ BeamAI uses Gun as its single HTTP backend (HTTP/2 supported).
 | **beamai_rag** | RAG functionality: splitting, vector embeddings, similarity search, reranking, grounded generation | Project | [README](apps/beamai_rag/README_EN.md) |
 | **beamai_privacy** | Privacy masking: deterministic placeholders, 22 built-in types with a catalog, cue rules, shape-preserving fakes, llama.cpp detection, streaming restore | Project | [Design](designs/privacy_sandbox.md), [2.5.0](designs/privacy_catalog_cues.md) |
 | **beamai_sandbox** | Command sandbox: bubblewrap, approval orchestration, path guards, sandboxed shell tool | Project | [Design](designs/privacy_sandbox.md) |
+| **beamai_policy** | Upper-layer runtime policies: context compaction, tool-output truncation, admission control, approval policies, failure protection and dead-loop reminders | Project | [README](apps/beamai_policy/README_EN.md), [Design](designs/clj_agent_borrow.md) |
 
 ## Running Examples
 
@@ -524,9 +539,9 @@ test_zhipu_anthropic:test_agent_with_tools().   %% Agent tool calling
 
 | Metric | Count |
 |--------|-------|
-| **OTP Applications (Project)** | 7 |
+| **OTP Applications (Project)** | 8 |
 | **Core Dependencies (BeamAI)** | 3 |
-| **Source Modules (Project)** | 120 |
+| **Source Modules (Project)** | 133 |
 
 **Project Applications:**
 - beamai_tools
@@ -536,6 +551,7 @@ test_zhipu_anthropic:test_agent_with_tools().   %% Agent tool calling
 - beamai_rag
 - beamai_privacy
 - beamai_sandbox
+- beamai_policy
 
 **Core Dependencies (from BeamAI):**
 - beamai_core

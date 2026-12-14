@@ -6,11 +6,11 @@ This document describes the runtime and application dependencies for the current
 
 ## Upstream BeamAI
 
-Upstream applications are fetched with `git_subdir`. `rebar.config` declares `{tag, "v2.2.1"}`;
+Upstream applications are fetched with `git_subdir`. `rebar.config` declares `{tag, "v3.0.0"}`;
 the committed `rebar.lock` is authoritative for builds. All three upstream applications currently resolve to:
 
 ```text
-7cd2455c165918ce3e15aae6213f8441c6b61189
+9bbb3d03355844e840384606f426d91170b8521f
 ```
 
 Read-only verification:
@@ -60,5 +60,8 @@ Dependency direction: `beamai_agent` and `beamai_llm` build and run on top of `b
 | `beamai_a2a` | `beamai_core`, `beamai_agent` | `cowboy` (Cowboy HTTP adapter) |
 | `beamai_mcp` | `beamai_core` | `cowboy` (server HTTP), `gun` (HTTP/SSE transport) |
 | `beamai_agui` | `beamai_core`, `beamai_agent` | `cowboy` (Cowboy HTTP adapter) |
+| `beamai_privacy` | `beamai_core` | — (the masking kernel also works without beamai) |
+| `beamai_sandbox` | — (kernel / stdlib only) | — |
+| `beamai_policy` | `beamai_core` | `beamai_llm` (the summarizer calls a chat model) |
 
 `optional_applications` marks optional runtime features. Include the optional application in a release when its modules are needed.

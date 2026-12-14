@@ -8,7 +8,7 @@
 
 基于 [BeamAI](https://github.com/TTalkPro/beamai) 的高性能 AI Agent 扩展框架，提供完整的 Agent 开发工具链。
 
-本项目依赖 [BeamAI 核心库](https://github.com/TTalkPro/beamai) 的 v2.2.1 tag，包含以下扩展功能：
+本项目依赖 [BeamAI 核心库](https://github.com/TTalkPro/beamai) 的 v3.0.0 tag，包含以下扩展功能：
 
 ## 特性
 
@@ -39,6 +39,13 @@
 - **RAG**: 检索增强生成
   - 向量嵌入和相似度搜索
   - 文本分割
+
+- **运行策略（beamai_policy）**: Agent 上层策略 filter
+  - 摘要式上下文压缩（微压缩 → 安全切点摘要 → 丢最老 → 超长重发）
+  - 工具结果头尾截断 + 全文另存 + `read_tool_output` 读回
+  - 并发准入（按键票据池、FIFO 排队可超时、限流头快照）
+  - 审批策略（声明式规则、会话缓存、审批者链、拒绝熔断）
+  - 失败保护与死循环提醒
 
 ## 快速开始
 
@@ -230,10 +237,17 @@ apps/
 │   ├── llama.cpp      # 模型识别器（HTTP）
 │   └── Filter         # around_chat 遮 / 还原 + token 流还原
 │
-└── beamai_sandbox/     # 命令沙盒
-    ├── bwrap          # Linux bubblewrap
-    ├── Orchestrator   # 审批 → 沙盒 → 拒判 → 重跑
-    └── Tools          # 沙盒版 shell_execute、文件工具路径守卫
+├── beamai_sandbox/     # 命令沙盒
+│   ├── bwrap          # Linux bubblewrap
+│   ├── Orchestrator   # 审批 → 沙盒 → 拒判 → 重跑
+│   └── Tools          # 沙盒版 shell_execute、文件工具路径守卫
+│
+└── beamai_policy/      # 上层运行策略
+    ├── Compaction     # 摘要式上下文压缩
+    ├── Tool Output    # 工具结果截断 + 读回
+    ├── Admission      # 并发准入 + 限流快照
+    ├── Approval       # 审批规则 / 会话缓存 / 拒绝熔断
+    └── Guard          # 失败保护与死循环提醒
 ```
 
 ### 依赖关系
@@ -248,7 +262,7 @@ apps/
 │   服务层 (本项目扩展)                               │
 │  (beamai_tools, beamai_rag, beamai_a2a,             │
 │   beamai_mcp, beamai_agui, beamai_privacy,          │
-│   beamai_sandbox)                                   │
+│   beamai_sandbox, beamai_policy)                    │
 └────────────────┬────────────────────────────────────┘
                  │
 ┌────────────────┴────────────────────────────────────┐
@@ -259,7 +273,7 @@ apps/
 ```
 
 **依赖说明：**
-- 本项目通过 `rebar.config` 依赖 [BeamAI](https://github.com/TTalkPro/beamai) 的 v2.2.1 tag
+- 本项目通过 `rebar.config` 依赖 [BeamAI](https://github.com/TTalkPro/beamai) 的 v3.0.0 tag
 - 核心功能（ChatClient、LLM、SimpleAgent）由 BeamAI 提供
 - 本项目专注于协议支持（A2A、MCP、AG-UI）、工具系统和 RAG 功能
 
@@ -464,6 +478,7 @@ BeamAI 使用 Gun 作为唯一 HTTP 后端（支持 HTTP/2）。
 | **beamai_rag** | RAG 功能：文档分割、向量嵌入、相似度搜索、重排序、上下文生成 | 本项目 | [README](apps/beamai_rag/README.md) |
 | **beamai_privacy** | 隐私脱敏：发给模型前把密钥 / 个人信息换成占位符、回来后还原；22 类内置类型与类型目录、提示词规则、形状替身；llama.cpp 识别器 | 本项目 | [设计](designs/privacy_sandbox.md)、[2.5.0](designs/privacy_catalog_cues.md) |
 | **beamai_sandbox** | 命令沙盒：Linux bubblewrap、审批编排、路径守卫、沙盒版 shell 工具 | 本项目 | [设计](designs/privacy_sandbox.md) |
+| **beamai_policy** | 上层运行策略：上下文压缩、工具结果截断、并发准入、审批策略、失败保护与死循环提醒 | 本项目 | [README](apps/beamai_policy/README.md)、[设计](designs/clj_agent_borrow.md) |
 
 ## 运行示例
 
@@ -523,9 +538,9 @@ test_zhipu_anthropic:test_agent_with_tools().   %% Agent 工具调用
 
 | 指标 | 数量 |
 |------|------|
-| **OTP 应用（本项目）** | 7 个 |
+| **OTP 应用（本项目）** | 8 个 |
 | **核心依赖（BeamAI）** | 3 个 |
-| **源代码模块（本项目）** | 120 个 |
+| **源代码模块（本项目）** | 133 个 |
 
 **本项目应用：**
 - beamai_tools
@@ -535,6 +550,7 @@ test_zhipu_anthropic:test_agent_with_tools().   %% Agent 工具调用
 - beamai_rag
 - beamai_privacy
 - beamai_sandbox
+- beamai_policy
 
 **核心依赖（来自 BeamAI）：**
 - beamai_core
