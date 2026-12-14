@@ -76,15 +76,57 @@ Server options: `card`, `extended_card`, `executor`, `agent_config`, `streaming`
 
 Executors run in their own process: a crash fails the task; `CancelTask` kills it.
 
-**HITL agents need a custom executor.** The default executor builds a fresh agent per message
-and runs `beamai_agent:run/2`; it keeps no state. When the agent pauses (`interrupt_tools`, an
-`on_tool_call` interrupt, or beamai 2.2.0 tool confirmation via `requires_confirmation` /
-`confirmation`) it cannot resume, so it returns `{error, {agent_interrupted, InterruptType}}`
-and the task becomes `FAILED`. It does **not** pretend to be `INPUT_REQUIRED`: the next message
-would start a new agent from scratch and could not resume that pause. For human-in-the-loop,
-write an executor that gives the agent a `pause_store` and a `conversation_id` (e.g. the
-`context_id`), returns `{input_required, Q}` on interrupt, and resumes on the next message with
-`beamai_agent:resume/3` (`beamai_agent:confirm/3` for confirmation pauses).
+### The default executor's HITL: pauses go to a pause_store, the same task resumes
+
+The default executor builds a fresh agent per message and runs `beamai_agent:run/2`; it keeps
+no state. When the agent pauses (`interrupt_tools`, an `on_tool_call` interrupt, tool
+confirmation via `requires_confirmation` / `confirmation`, or `on_env_error => pause`) the
+pause snapshot is written to a `pause_store` under the key `a2a-task:<taskId>` (see
+`beamai_a2a_pause`), the task becomes `INPUT_REQUIRED` and the status message lists the
+pending calls. When the client replies with the same taskId (approve / reject, or a data Part
+decision) the executor claims the snapshot and resumes — with a brand-new agent, so a
+persistent store (`beamai_pause_store_dets`) keeps working across process or node restarts.
+
+The pause_store is taken from: the executor option `pause_store`, then `agent_config`'s
+`pause_store`, then the in-process ETS store started by the `beamai_a2a` application
+(`beamai_a2a_pause_store`).
+
+```erlang
+%% Resuming across restarts (the DETS store process is started by the host's supervision tree)
+{ok, _} = beamai_pause_store_dets:start_link(my_a2a_pauses, #{file => "pauses.dets"}),
+Exec = beamai_a2a_executor:default_executor(
+         AgentConfig, #{pause_store => beamai_pause_store_dets:handle(my_a2a_pauses)}),
+{ok, _} = beamai_a2a_server:start_link(#{card => Card, executor => Exec}).
+```
+
+**Decisions in the reply** (`beamai_a2a_pause:decision/1`):
+
+| Reply | Decision |
+|---|---|
+| data Part `{"approve": true \| false}` | approve / reject |
+| data Part `{"decision": "approve" \| "reject" \| "reply"}` | the same action |
+| data Part with `"reason"` / `"args"` / `"reply"` | rejection reason / new arguments on approve / reply text |
+| data Part `{"decisions": {"<toolCallId>": true \| false \| {...}}}` | per-call decisions for a confirmation pause |
+| text approve / approved / yes / y / ok / 同意 / 批准 / 可以 | approve |
+| any other text | reject; when it is not a keyword like reject / no, the whole text is the reason |
+
+How the three pause kinds land: **approval** — approve runs the interrupted tool (`args`
+replaces its arguments), reject hands "rejected" to the model, `reply` makes the reply the tool
+result; **confirmation** (the whole batch stopped) each pending call takes its own entry from
+`decisions`, falling back to the overall decision, then goes through `beamai_agent:confirm/2`;
+**environment** (`on_env_error => pause`) — approve re-runs the failed call, anything else
+hands the original error to the model.
+
+With `pause_store => none`, with no store at all (the application did not start one), or
+without a taskId in the Ctx, the old stateless behaviour applies: the interrupt returns
+`{error, {agent_interrupted, InterruptType}}` and the task becomes `FAILED` — it does **not**
+pretend to be `INPUT_REQUIRED`, because a pause that cannot be resumed should not send the
+client into a reply loop.
+
+For a fully custom agent lifecycle, write a custom executor: give the agent a `pause_store`
+and a `conversation_id` (e.g. the `context_id`), return `{input_required, Q}` on interrupt and
+resume on the next message with `beamai_agent:resume/3` (`beamai_agent:confirm/3` for
+confirmation pauses).
 
 **Message-only replies.** For blocking and streaming sends a new task starts *provisional*:
 not registered, not stored, no events. The first externally visible action (a status with a

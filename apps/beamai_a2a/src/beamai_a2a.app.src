@@ -1,7 +1,7 @@
 {application, beamai_a2a, [
     {description, "A2A (Agent-to-Agent) Protocol 1.0 Implementation"},
-    {vsn, "2.9.0"},
-    {registered, [beamai_a2a_sup, beamai_a2a_task_sup, beamai_a2a_card_cache, beamai_a2a_push, beamai_a2a_auth, beamai_a2a_rate_limit]},
+    {vsn, "2.10.0"},
+    {registered, [beamai_a2a_sup, beamai_a2a_task_sup, beamai_a2a_card_cache, beamai_a2a_push, beamai_a2a_auth, beamai_a2a_rate_limit, beamai_a2a_pause_store]},
     {applications, [
         kernel,
         stdlib,
@@ -38,6 +38,7 @@
         beamai_a2a_store,        %% 存储接口
         beamai_a2a_store_memory, %% 内存存储（缺省）
         beamai_a2a_executor,     %% 执行器契约
+        beamai_a2a_pause,        %% 缺省执行器的 HITL 暂停（按任务存快照）
         beamai_a2a_push,         %% 推送通知
         beamai_a2a_middleware,   %% 认证与限流
 

@@ -11,6 +11,7 @@
 %%% ├── beamai_a2a_push (worker)
 %%% ├── beamai_a2a_auth (worker)
 %%% ├── beamai_a2a_rate_limit (worker)
+%%% ├── beamai_a2a_pause_store (worker，缺省执行器的进程内 HITL 暂停存储)
 %%% └── beamai_a2a_task_sup (simple_one_for_one)
 %%%     └── beamai_a2a_task (worker) × N
 %%% ```
@@ -88,6 +89,16 @@ init([]) ->
         modules => [beamai_a2a_rate_limit]
     },
 
+    %% 缺省执行器的暂停存储（进程内 ETS；跨重启请给执行器配持久后端）
+    PauseStore = #{
+        id => beamai_a2a_pause_store,
+        start => {beamai_pause_store_ets, start_link, [beamai_a2a_pause:default_store_name()]},
+        restart => permanent,
+        shutdown => 5000,
+        type => worker,
+        modules => [beamai_pause_store_ets]
+    },
+
     %% Task Supervisor（动态创建 Task 进程）
     TaskSup = #{
         id => beamai_a2a_task_sup,
@@ -98,6 +109,6 @@ init([]) ->
         modules => [beamai_a2a_task_sup]
     },
 
-    Children = [CardCache, PushService, AuthService, RateLimitService, TaskSup],
+    Children = [CardCache, PushService, AuthService, RateLimitService, PauseStore, TaskSup],
 
     {ok, {SupFlags, Children}}.

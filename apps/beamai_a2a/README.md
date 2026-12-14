@@ -113,14 +113,50 @@ end.
 执行器在独立进程里跑：崩溃 → `FAILED`；`CancelTask` 会杀掉它。
 任务处于 `WORKING`（执行器还在跑）时再发消息返回 UnsupportedOperation。
 
-**HITL agent 要自己写执行器。** 缺省执行器每条消息新建一个 agent 跑
-`beamai_agent:run/2`，不留状态。agent 停在中断上（`interrupt_tools`、`on_tool_call`
-返回 interrupt、beamai 2.2.0 的工具确认 `requires_confirmation` / `confirmation`）时它
-续不了跑，返回 `{error, {agent_interrupted, InterruptType}}`，任务置 `FAILED` ——
-**不伪装成 `INPUT_REQUIRED`**，因为下一条消息会从头新建 agent，接不上那次暂停。
-需要人在回路时请写自定义执行器：agent 配 `pause_store` 与 `conversation_id`
-（如取 `context_id`），中断时返回 `{input_required, Q}`，下一条消息到来时用
-`beamai_agent:resume/3`（确认暂停用 `beamai_agent:confirm/3`）续跑。
+### 缺省执行器的 HITL：暂停存 pause_store，同一任务回话续跑
+
+缺省执行器每条消息新建一个 agent 跑 `beamai_agent:run/2`，进程里**不留状态**。agent
+停在中断上（`interrupt_tools`、`on_tool_call` 返回 interrupt、工具确认
+`requires_confirmation` / `confirmation`、`on_env_error => pause`）时，暂停快照存进
+`pause_store`，key 是 `a2a-task:<taskId>`（见 `beamai_a2a_pause`），任务置
+`INPUT_REQUIRED`，状态消息列出待处理的调用。客户端带同一个 taskId 回话（approve /
+reject，或 data Part 决定）后，执行器从 store 认领快照续跑 —— 用的是新建的 agent，
+所以配持久 store（`beamai_pause_store_dets`）时换了进程 / 节点重启后照样接得上。
+
+pause_store 的来源依次是：执行器选项 `pause_store`、`agent_config` 里的 `pause_store`、
+`beamai_a2a` 应用起的进程内 ETS 存储（`beamai_a2a_pause_store`）。
+
+```erlang
+%% 跨重启续跑（DETS 存储进程由宿主监督树起）
+{ok, _} = beamai_pause_store_dets:start_link(my_a2a_pauses, #{file => "pauses.dets"}),
+Exec = beamai_a2a_executor:default_executor(
+         AgentConfig, #{pause_store => beamai_pause_store_dets:handle(my_a2a_pauses)}),
+{ok, _} = beamai_a2a_server:start_link(#{card => Card, executor => Exec}).
+```
+
+**回话里的决定**（`beamai_a2a_pause:decision/1`）：
+
+| 回话 | 决定 |
+|---|---|
+| data Part `{"approve": true \| false}` | 批准 / 拒绝 |
+| data Part `{"decision": "approve" \| "reject" \| "reply"}` | 同名动作 |
+| data Part 另带 `"reason"` / `"args"` / `"reply"` | 拒绝理由 / 批准时换参数 / 答复文本 |
+| data Part `{"decisions": {"<toolCallId>": true \| false \| {...}}}` | 确认暂停逐个调用的决定 |
+| 文本 approve / approved / yes / y / ok / 同意 / 批准 / 可以 | 批准 |
+| 其他文本 | 拒绝；不是 reject / no 这类关键词时整段文本当拒绝理由 |
+
+三种暂停各自的落法：**审批**批准 ⇒ 执行被中断的工具（`args` 换参数），拒绝 ⇒
+「已拒绝执行[：理由]」交给模型，`reply` ⇒ 答复文本即工具结果；**确认**（整批停下）每个
+待确认调用取 `decisions` 里自己的那条，没有的用整体决定，再走 `beamai_agent:confirm/2`；
+**环境**（`on_env_error => pause`）批准 ⇒ 重跑失败的调用，其余 ⇒ 原错误交给模型。
+
+显式给 `pause_store => none`，或一个都没有（应用没起），或 Ctx 里没有 taskId 时，回到无状态
+的老行为：中断返回 `{error, {agent_interrupted, InterruptType}}`，任务置 `FAILED` ——
+**不伪装成 `INPUT_REQUIRED`**，接不上的暂停不该让客户端去回话。
+
+需要完全自定义（自己的 agent 生命周期、自己的续跑语义）时，请写自定义执行器：agent 配
+`pause_store` 与 `conversation_id`（如取 `context_id`），中断时返回 `{input_required, Q}`，
+下一条消息到来时用 `beamai_agent:resume/3`（确认暂停用 `beamai_agent:confirm/3`）续跑。
 
 ### 只回 Message
 
