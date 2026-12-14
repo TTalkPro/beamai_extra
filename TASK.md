@@ -1,5 +1,17 @@
 # BeamAI Extra - Task List
 
+## 借鉴 clj-agent 0.7～1.0（2026-12-14）
+
+> 目标：MCP 工具改走 beamai 新的 `input_schema`（原样上 wire、放行优先校验）；补 MCP 0.8 / 0.10
+> （推送 hub + 心跳 + legacy GET、Origin、CallToolResult 原样回、on_tool_error、client capabilities、
+> -32021、扩展方法、completion、显示字段、trace context、响应缓存、Mcp-Param-*、server 池冷却）；
+> AG-UI 终态事件前先落状态；A2A 审批挂起跨进程续跑；新 app `beamai_policy`（摘要压缩、工具输出截断、
+> 并发准入、审批策略、工具守卫与死循环提醒）。设计见 [designs/clj_agent_borrow.md](designs/clj_agent_borrow.md)，
+> 任务见 [tasks/clj_agent_borrow.md](tasks/clj_agent_borrow.md)。
+
+- [x] S / G / M1–M5 / P 全部完成（未提交）；依赖 beamai v3.0.0
+- [x] M6 Skills SEP-2640 补全（skills/get、resources/directory/read、frontmatter、client 校验加载；未提交）
+
 ## beamai_a2a：存储接口、只回 Message、只认 1.0（2026-12-03）
 
 > 目标：缺 `A2A-Version` 头按 1.0（不再有 0.3 的概念）；任务与推送配置走存储接口
