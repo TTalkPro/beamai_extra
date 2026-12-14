@@ -57,9 +57,10 @@ test_basic_conversion() ->
     Parameters = maps:get(parameters, AgentTool),
     ?assertEqual(#{type => string, required => false},
                  maps:get(<<"arg1">>, Parameters)),
-    %% 回归：转换结果必须能直接进入 beamai_tool 的 schema 构建。
-    ?assertMatch(#{parameters := #{type := object,
-                                   properties := #{<<"arg1">> := #{type := string}}}},
+    %% MCP 的 inputSchema 原样作为 input_schema，beamai 原样发给模型
+    ?assertEqual(McpTool#mcp_tool.input_schema, maps:get(input_schema, AgentTool)),
+    ?assertMatch(#{parameters := #{<<"type">> := <<"object">>,
+                                   <<"properties">> := #{<<"arg1">> := #{<<"type">> := <<"string">>}}}},
                  beamai_tool:to_tool_spec(AgentTool)),
     ?assert(is_function(maps:get(handler, AgentTool))),
 
@@ -272,3 +273,43 @@ test_format_term_error() ->
     ?assert(binary:match(Result, <<"Error:">>) =/= nomatch),
 
     ok.
+
+%%====================================================================
+%% 测试：input_schema 透传与放行优先校验（beamai designs/tool_schema_unify.md）
+%%====================================================================
+
+input_schema_test_() ->
+    Schema = #{<<"type">> => <<"object">>,
+               <<"properties">> => #{
+                   <<"loc">> => #{<<"type">> => <<"object">>,
+                                  <<"properties">> => #{<<"city">> => #{<<"type">> => <<"string">>}},
+                                  <<"required">> => [<<"city">>]},
+                   <<"days">> => #{<<"type">> => <<"integer">>, <<"minimum">> => 1},
+                   <<"alt">> => #{<<"anyOf">> => [#{<<"type">> => <<"string">>}]}},
+               <<"required">> => [<<"loc">>]},
+    McpTool = #mcp_tool{name = <<"weather">>, description = <<"w">>, input_schema = Schema,
+                        handler = fun(Args) ->
+                                      {ok, [#{<<"type">> => <<"text">>,
+                                              <<"text">> => iolist_to_binary(json:encode(Args))}]}
+                                  end},
+    Tool = beamai_mcp_adapter:mcp_tool_to_beamai_tool(McpTool),
+    [
+     {"有损 parameters 也保留嵌套属性（原来读错 map 全丢）",
+      ?_assertMatch(#{<<"loc">> := #{properties := #{<<"city">> := #{type := string}}}},
+                    maps:get(parameters, Tool))},
+     {"带必需参数的 MCP 工具：合法调用执行 handler（参数原样）",
+      ?_assertMatch({ok, _},
+                    beamai_tool:invoke(Tool, #{<<"loc">> => #{<<"city">> => <<"bj">>},
+                                               <<"days">> => 2, <<"alt">> => 5}))},
+     {"缺嵌套必需参数：执行前拦下，报点路径",
+      fun() ->
+          {error, Reason} = beamai_tool:invoke(Tool, #{<<"loc">> => #{}}),
+          ?assertMatch(#{errors := [<<"缺少必需参数: loc.city"/utf8>>]}, Reason)
+      end},
+     {"MCP 参数不强转：\"2\" 对 integer 报错而不是悄悄改",
+      fun() ->
+          {error, Reason} = beamai_tool:invoke(Tool, #{<<"loc">> => #{<<"city">> => <<"x">>},
+                                                       <<"days">> => <<"2">>}),
+          ?assertMatch(#{reason := invalid_tool_args}, Reason)
+      end}
+    ].

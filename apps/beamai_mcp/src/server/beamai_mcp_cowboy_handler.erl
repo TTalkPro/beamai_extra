@@ -40,6 +40,17 @@
 %%%                               #{env => #{dispatch => Dispatch}}).
 %%% ```
 %%%
+%%% == 推送与访问控制（可选配置）==
+%%%
+%%% - `subscription_registry => Pid'（beamai_mcp_subscriptions 起的广播 hub）：
+%%%   modern 的 `subscriptions/listen' SSE 长流；legacy 模式下 GET（`Accept:
+%%%   text/event-stream'）开推送流、SSE 传输的会话流也登记为 legacy 监听者，
+%%%   `publish_*' 的通知两个时代都收得到。没配 hub 时 GET 仍是 405。
+%%% - `heartbeat_ms'（缺省 15000，`infinity' 关闭）：推送流上的 SSE 注释心跳，
+%%%   防代理掐空闲连接、让断开的对端尽早被发现。
+%%% - `origin_allowed'（缺省不检查，见 beamai_mcp_origin）：`loopback' /
+%%%   `[Origin]' / `fun/1' / `any'。
+%%%
 %%% @end
 %%%-------------------------------------------------------------------
 -module(beamai_mcp_cowboy_handler).
@@ -65,8 +76,14 @@
 -record(sse_state, {
     server_pid :: pid() | undefined,
     session_id :: binary() | undefined,
-    config :: map()
+    config :: map(),
+    %% 配了广播 hub 时，会话流同时是 legacy 推送监听者
+    registry = undefined :: pid() | undefined,
+    heartbeat_ms = infinity :: pos_integer() | infinity
 }).
+
+-define(DEFAULT_HEARTBEAT_MS, 15000).
+-define(HEARTBEAT_FRAME, <<": heartbeat\n\n">>).
 
 %%====================================================================
 %% Cowboy Handler 实现
@@ -75,10 +92,37 @@
 %% @doc 初始化请求处理
 %%
 %% 根据请求方法和配置的 mode 分发到不同的处理逻辑。
-init(Req, Config) ->
-    Method = cowboy_req:method(Req),
-    Mode = maps:get(mode, Config, streamable_http),
-    handle_by_mode(Method, Mode, Req, Config).
+init(Req0, Config) ->
+    Origin = cowboy_req:header(<<"origin">>, Req0),
+    Policy = maps:get(origin_allowed, Config, undefined),
+    case beamai_mcp_origin:check(Policy, Origin) of
+        true ->
+            Req = apply_cors(Policy, Origin, Req0),
+            Method = cowboy_req:method(Req),
+            Mode = maps:get(mode, Config, streamable_http),
+            handle_by_mode(Method, Mode, Req, Config);
+        false ->
+            Req2 = cowboy_req:reply(403, #{
+                <<"content-type">> => <<"application/json">>
+            }, beamai_utils:encode_json(#{
+                <<"error">> => <<"Origin not allowed">>
+            }), Req0),
+            {ok, Req2, undefined}
+    end.
+
+%% @private CORS 头经 resp_header 挂到 Req 上，reply / stream_reply 都会带上。
+apply_cors(Policy, Origin, Req) ->
+    case beamai_mcp_origin:allow_origin_header(Policy, Origin) of
+        undefined ->
+            Req;
+        <<"*">> ->
+            cowboy_req:set_resp_header(
+                <<"access-control-allow-origin">>, <<"*">>, Req);
+        Value ->
+            Req1 = cowboy_req:set_resp_header(
+                <<"access-control-allow-origin">>, Value, Req),
+            cowboy_req:set_resp_header(<<"vary">>, <<"origin">>, Req1)
+    end.
 
 %% @private 根据模式处理请求
 handle_by_mode(<<"POST">>, streamable_http, Req, Config) ->
@@ -98,7 +142,13 @@ handle_by_mode(<<"GET">>, sse_init, Req, Config) ->
 handle_by_mode(<<"GET">>, streamable_http, Req, Config) ->
     case beamai_mcp_protocol:is_modern_mode(Config) of
         true -> method_not_allowed(<<"GET">>, <<"POST, OPTIONS">>, Req);
-        false -> handle_by_mode(<<"GET">>, unsupported_mode, Req, Config)
+        false ->
+            case maps:get(subscription_registry, Config, undefined) of
+                Registry when is_pid(Registry) ->
+                    handle_legacy_push(Registry, Req, Config);
+                _ ->
+                    handle_by_mode(<<"GET">>, unsupported_mode, Req, Config)
+            end
     end;
 handle_by_mode(<<"OPTIONS">>, _, Req, Config) ->
     handle_options(Req, Config);
@@ -252,23 +302,13 @@ handle_modern_subscription(Id, Body, Req, Config) ->
                         #{<<"subscriptionId">> => SubscriptionId},
                         ServerInfo, Id),
                     Initial = beamai_mcp_jsonrpc:encode_response(Id, Result),
-                    Headers = #{
-                        <<"content-type">> => <<"text/event-stream">>,
-                        <<"cache-control">> => <<"no-cache">>,
-                        <<"connection">> => <<"keep-alive">>,
-                        <<"access-control-allow-origin">> => <<"*">>
-                    },
-                    Req2 = cowboy_req:stream_reply(200, Headers, Req),
+                    Req2 = cowboy_req:stream_reply(200, sse_headers(), Req),
                     cowboy_req:stream_body(
                         beamai_mcp_handler:format_sse_response(
                             <<"response">>, Initial), nofin, Req2),
                     ok = beamai_mcp_subscriptions:subscribe(
                         Registry, SubscriptionId, self(), Filters),
-                    State = #modern_subscription_state{
-                        registry = Registry,
-                        subscription_id = SubscriptionId
-                    },
-                    {cowboy_loop, Req2, State};
+                    open_push_loop(Registry, SubscriptionId, Req2, Config);
                 _ ->
                     Error = beamai_mcp_protocol:modern_error(
                         Id, ?MCP_ERROR_INTERNAL,
@@ -290,6 +330,81 @@ handle_modern_subscription(Id, Body, Req, Config) ->
                 Id, <<"Invalid modern protocol envelope">>),
             reply_json(400, encode_error(Error), Req)
     end.
+
+%% @private legacy（2025-11-25 及更早）的 GET 推送流。
+%%
+%% 规范：客户端 MAY 用 GET 开一条 SSE 收服务端主动消息，服务端要么给 SSE、
+%% 要么 405。会话可选：带了 mcp-session-id 就必须是活会话（否则 404，客户端
+%% 重新 initialize）；不带也照样开流（hub 不按会话分）。不接受 SSE ⇒ 406。
+%% 不做 Last-Event-ID 续传（事件不缓存）。
+handle_legacy_push(Registry, Req, Config) ->
+    case accepts_event_stream(Req) of
+        false ->
+            Req2 = cowboy_req:reply(406, #{
+                <<"content-type">> => <<"application/json">>
+            }, beamai_utils:encode_json(#{
+                <<"error">> => <<"GET requires Accept: text/event-stream">>
+            }), Req),
+            {ok, Req2, undefined};
+        true ->
+            SessionId = cowboy_req:header(<<"mcp-session-id">>, Req),
+            case session_ok(SessionId) of
+                true ->
+                    Headers = add_session_header(sse_headers(), SessionId),
+                    Req2 = cowboy_req:stream_reply(200, Headers, Req),
+                    ListenerId = beamai_mcp_types:new_session_id(),
+                    ok = beamai_mcp_subscriptions:subscribe_legacy(
+                        Registry, ListenerId, self()),
+                    open_push_loop(Registry, ListenerId, Req2, Config);
+                false ->
+                    Req2 = cowboy_req:reply(404, #{}, <<>>, Req),
+                    {ok, Req2, undefined}
+            end
+    end.
+
+session_ok(undefined) ->
+    true;
+session_ok(SessionId) ->
+    case beamai_mcp_session_registry:lookup(SessionId) of
+        {ok, _ServerPid} -> true;
+        {error, not_found} -> false
+    end.
+
+accepts_event_stream(Req) ->
+    case cowboy_req:header(<<"accept">>, Req) of
+        undefined -> false;
+        Accept -> binary:match(Accept, <<"text/event-stream">>) =/= nomatch
+    end.
+
+%% @private 推送流的公共收尾：盯住 hub（hub 死了就收流）、起心跳。
+open_push_loop(Registry, ListenerId, Req, Config) ->
+    _ = erlang:monitor(process, Registry),
+    Heartbeat = heartbeat_ms(Config),
+    schedule_heartbeat(Heartbeat),
+    State = #modern_subscription_state{
+        registry = Registry,
+        subscription_id = ListenerId,
+        heartbeat_ms = Heartbeat
+    },
+    {cowboy_loop, Req, State}.
+
+heartbeat_ms(Config) ->
+    case maps:get(heartbeat_ms, Config, ?DEFAULT_HEARTBEAT_MS) of
+        Ms when is_integer(Ms), Ms > 0 -> Ms;
+        _ -> infinity
+    end.
+
+schedule_heartbeat(infinity) -> ok;
+schedule_heartbeat(Ms) ->
+    _ = erlang:send_after(Ms, self(), beamai_mcp_heartbeat),
+    ok.
+
+sse_headers() ->
+    #{
+        <<"content-type">> => <<"text/event-stream">>,
+        <<"cache-control">> => <<"no-cache">>,
+        <<"connection">> => <<"keep-alive">>
+    }.
 
 %% @private Validate the modern envelope and requested listen filters.
 subscription_request(Body) ->
@@ -509,17 +624,26 @@ handle_sse_init(Req, Config) ->
     EndpointEvent = beamai_mcp_handler:format_sse_response(
                       <<"endpoint">>, beamai_utils:encode_json(#{<<"uri">> => Endpoint})),
 
-    RespHeaders = #{
-        <<"content-type">> => <<"text/event-stream">>,
-        <<"cache-control">> => <<"no-cache">>,
-        <<"connection">> => <<"keep-alive">>,
-        <<"access-control-allow-origin">> => <<"*">>
-    },
-    Req2 = cowboy_req:stream_reply(200, RespHeaders, Req),
+    Req2 = cowboy_req:stream_reply(200, sse_headers(), Req),
     cowboy_req:stream_body(iolist_to_binary(EndpointEvent), nofin, Req2),
 
     ok = beamai_mcp_session_registry:register_sse(SessionId, ServerPid, self()),
-    State = #sse_state{server_pid = ServerPid, session_id = SessionId, config = Config},
+    %% 配了广播 hub：会话流同时登记为 legacy 推送监听者（收全部 list_changed）
+    {Registry, Heartbeat} =
+        case maps:get(subscription_registry, Config, undefined) of
+            Hub when is_pid(Hub) ->
+                ok = beamai_mcp_subscriptions:subscribe_legacy(
+                    Hub, SessionId, self()),
+                _ = erlang:monitor(process, Hub),
+                Ms = heartbeat_ms(Config),
+                schedule_heartbeat(Ms),
+                {Hub, Ms};
+            _ ->
+                {undefined, infinity}
+        end,
+    State = #sse_state{server_pid = ServerPid, session_id = SessionId,
+                       config = Config, registry = Registry,
+                       heartbeat_ms = Heartbeat},
     {cowboy_loop, Req2, State}.
 
 %% @private 处理 SSE 模式下的消息 POST（`/message?session_id=X'）
@@ -573,10 +697,26 @@ info({send_event, EventType, Data}, Req, State) ->
     cowboy_req:stream_body(iolist_to_binary(EventData), nofin, Req),
     {ok, Req, State};
 
-info({subscription_event, Event}, Req,
-     #modern_subscription_state{} = State) ->
+info({subscription_event, Event}, Req, State) ->
+    %% modern listen 流、legacy GET 推送流、SSE 会话流都走这里
     cowboy_req:stream_body(iolist_to_binary(Event), nofin, Req),
     {ok, Req, State};
+
+info(beamai_mcp_heartbeat, Req, State) ->
+    %% SSE 注释帧：客户端忽略，代理不再把连接当空闲掐掉
+    cowboy_req:stream_body(?HEARTBEAT_FRAME, nofin, Req),
+    schedule_heartbeat(state_heartbeat(State)),
+    {ok, Req, State};
+
+info(subscription_closed, Req, State) ->
+    %% hub 的 close_all / 停机：优雅收尾（写 fin），不等对端超时
+    graceful_close(Req, State);
+
+info({'DOWN', _Ref, process, Pid, _Reason}, Req, State) ->
+    case state_registry(State) of
+        Pid -> graceful_close(Req, State);
+        _ -> {ok, Req, State}
+    end;
 
 info(close, Req, State) ->
     %% registry 已负责停 server（stop_session_pids），这里只收流。
@@ -590,8 +730,25 @@ terminate(_Reason, _Req, #modern_subscription_state{
     registry = Registry, subscription_id = Id}) ->
     catch beamai_mcp_subscriptions:unsubscribe(Registry, Id),
     ok;
+terminate(_Reason, _Req, #sse_state{registry = Registry, session_id = Id})
+  when is_pid(Registry) ->
+    catch beamai_mcp_subscriptions:unsubscribe(Registry, Id),
+    ok;
 terminate(_Reason, _Req, _State) ->
     ok.
+
+%% @private 写一个空的 fin 帧结束 SSE 响应，然后停掉 loop。
+graceful_close(Req, State) ->
+    catch cowboy_req:stream_body(<<>>, fin, Req),
+    {stop, Req, State}.
+
+state_heartbeat(#modern_subscription_state{heartbeat_ms = Ms}) -> Ms;
+state_heartbeat(#sse_state{heartbeat_ms = Ms}) -> Ms;
+state_heartbeat(_) -> infinity.
+
+state_registry(#modern_subscription_state{registry = Registry}) -> Registry;
+state_registry(#sse_state{registry = Registry}) -> Registry;
+state_registry(_) -> undefined.
 
 %%====================================================================
 %% CORS 和 OPTIONS 处理
@@ -600,10 +757,17 @@ terminate(_Reason, _Req, _State) ->
 %% @private 处理 OPTIONS 请求（CORS 预检）
 handle_options(Req, Config) ->
     Mode = maps:get(mode, Config, streamable_http),
+    Methods = case Mode =:= streamable_http andalso
+                   not beamai_mcp_protocol:is_modern_mode(Config) andalso
+                   is_pid(maps:get(subscription_registry, Config, undefined)) of
+        true -> <<"GET, ", (allowed_methods(Mode))/binary>>;
+        false -> allowed_methods(Mode)
+    end,
     Req2 = cowboy_req:reply(204, #{
-        <<"access-control-allow-origin">> => <<"*">>,
-        <<"access-control-allow-methods">> => allowed_methods(Mode),
-        <<"access-control-allow-headers">> => <<"content-type, mcp-session-id, authorization">>,
+        <<"access-control-allow-methods">> => Methods,
+        <<"access-control-allow-headers">> =>
+            <<"content-type, mcp-session-id, authorization, "
+              "mcp-protocol-version, mcp-method, mcp-name, last-event-id">>,
         <<"access-control-max-age">> => <<"86400">>
     }, <<>>, Req),
     {ok, Req2, undefined}.
@@ -615,19 +779,13 @@ handle_options(Req, Config) ->
 %% @private 构建响应头
 -spec build_response_headers(json | sse, binary() | undefined) -> map().
 build_response_headers(json, SessionId) ->
+    %% CORS 头由 init/2 按 origin_allowed 策略挂在 Req 上（缺省仍是 `*'）
     Base = #{
-        <<"content-type">> => <<"application/json">>,
-        <<"access-control-allow-origin">> => <<"*">>
+        <<"content-type">> => <<"application/json">>
     },
     add_session_header(Base, SessionId);
 build_response_headers(sse, SessionId) ->
-    Base = #{
-        <<"content-type">> => <<"text/event-stream">>,
-        <<"cache-control">> => <<"no-cache">>,
-        <<"connection">> => <<"keep-alive">>,
-        <<"access-control-allow-origin">> => <<"*">>
-    },
-    add_session_header(Base, SessionId).
+    add_session_header(sse_headers(), SessionId).
 
 %% @private 添加会话 ID 头
 -spec add_session_header(map(), binary() | undefined) -> map().

@@ -2,78 +2,114 @@
 
 English | [中文](README.md)
 
-Model Context Protocol (MCP) implementation, supporting both MCP servers and clients.
+Model Context Protocol (MCP) implementation — server and client.
 
 ## Features
 
-- Complete MCP protocol implementation
-- Client: Connect to external MCP servers
-- Server: Expose tools, resources, prompts
-- Multiple transport layers: stdio, HTTP, SSE
-- Resource subscription and notifications
-- Pagination query support
+- Full MCP implementation (modern `2026-07-28` by default, legacy can be enabled explicitly)
+- Client: connect to external MCP servers (stdio / HTTP / SSE transports)
+- Server: expose tools, resources, resource templates and prompts
+- Resource subscriptions and notifications (push hub: modern `subscriptions/listen`, legacy GET push stream)
+- Pagination for tools / resources / prompts / skills
+- **Skills extension (SEP-2640)**: `skills/list`, `skills/get`, `resources/directory/read`;
+  skill files also appear in the standard `resources/list` / `resources/read`. The client side
+  verifies digest / size / frontmatter
+- Client capabilities: `client_capabilities` / `extensions` / `trace_context` (W3C Trace Context),
+  the `-32021` capability gate, extension methods, completion, elicitation / sampling / roots
+  constructors, display fields
+- Client response cache (honouring the server's `ttlMs` / `cacheScope`), `Mcp-Param-*` header mirroring
+- Server: tool-error hook (`on_tool_error`), pass-through `{call_tool_result, Map}`, Origin policy
 
-## Module Overview
+## Modules
 
-### Core Modules
+### Core
 
-- **beamai_mcp_types** - Type definitions and records
-- **beamai_mcp_jsonrpc** - JSON-RPC encoding/decoding
+- **beamai_mcp_types** - types and constructors (tools, resources, resource templates, prompts, capabilities)
+- **beamai_mcp_jsonrpc** - JSON-RPC codec
+- **beamai_mcp_protocol** - protocol constants and versions
+- **beamai_mcp_param_headers** - `Mcp-Param-*` header mirroring
+- **beamai_mcp_request_state** - per-request state
 
 ### Client
 
 - **beamai_mcp_client** - MCP client (gen_statem)
-- **beamai_mcp_client_sup** - Client supervisor
+- **beamai_mcp_client_sup** - client supervisor
+- **beamai_mcp_client_registry** - client registry + server pool (lazy connect, unreachable cooldown)
 
 ### Server
 
-- **beamai_mcp_server** - MCP server
-- **beamai_mcp_server_sup** - Server supervisor
-- **beamai_mcp_handler** - Request handler
-- **beamai_mcp_cowboy_handler** - Cowboy adapter
+- **beamai_mcp_server** - MCP server (gen_server)
+- **beamai_mcp_server_sup** - server supervisor
+- **beamai_mcp_handler** - request handler
+- **beamai_mcp_cowboy_handler** - Cowboy adapter (optional)
+- **beamai_mcp_subscriptions** - push broadcast hub
+- **beamai_mcp_task_store** - storage for tool tasks
+- **beamai_mcp_skills** - Skills extension data layer (shared by both sides)
+- **beamai_mcp_frontmatter** - YAML-subset frontmatter parser for `SKILL.md`
+- **beamai_mcp_session_registry** - session registry
+- **beamai_mcp_origin** - browser Origin policy
 
-### Transport Layer
+### Transports
 
-- **beamai_mcp_transport** - Transport layer behavior
+- **beamai_mcp_transport** - transport behaviour (`create/1`, `connect/2`, `send/3`, `recv/3`, `close/2`)
 - **beamai_mcp_transport_stdio** - stdio transport
-- **beamai_mcp_transport_http** - HTTP transport
-- **beamai_mcp_transport_sse** - SSE transport
+- **beamai_mcp_transport_http_gun** - HTTP transport (Gun backend, HTTP/2)
+- **beamai_mcp_transport_sse_gun** - SSE transport (Gun backend)
 
-## API Documentation
+### Adapter
+
+- **beamai_mcp_adapter** - MCP tool ↔ beamai tool conversion
+
+## API
 
 ### beamai_mcp_client
 
 ```erlang
-%% Start client
+%% Lifecycle
 beamai_mcp_client:start_link(Config) -> {ok, Pid} | {error, Reason}.
-
-%% Stop client
 beamai_mcp_client:stop(Pid) -> ok.
+beamai_mcp_client:await_connected(Pid) -> {ok, Info} | {error, Reason}.
+beamai_mcp_client:await_connected(Pid, Timeout) -> {ok, Info} | {error, Reason}.
 
-%% Initialize connection
+%% Handshake and heartbeat
 beamai_mcp_client:initialize(Pid) -> {ok, ServerInfo} | {error, Reason}.
-
-%% Heartbeat
 beamai_mcp_client:ping(Pid) -> ok | {error, Reason}.
 
-%% Tool operations
+%% Tools
 beamai_mcp_client:list_tools(Pid) -> {ok, Tools} | {error, Reason}.
 beamai_mcp_client:list_tools(Pid, Options) -> {ok, Tools} | {error, Reason}.
 beamai_mcp_client:call_tool(Pid, Name, Args) -> {ok, Result} | {error, Reason}.
 beamai_mcp_client:call_tool(Pid, Name, Args, Options) -> {ok, Result} | {error, Reason}.
 
-%% Resource operations
+%% Resources
 beamai_mcp_client:list_resources(Pid) -> {ok, Resources} | {error, Reason}.
 beamai_mcp_client:list_resources(Pid, Options) -> {ok, Resources} | {error, Reason}.
 beamai_mcp_client:read_resource(Pid, Uri) -> {ok, Contents} | {error, Reason}.
+beamai_mcp_client:read_resource(Pid, Uri, Options) -> {ok, Contents} | {error, Reason}.
 beamai_mcp_client:subscribe_resource(Pid, Uri) -> ok | {error, Reason}.
 beamai_mcp_client:unsubscribe_resource(Pid, Uri) -> ok | {error, Reason}.
 
-%% Prompt operations
+%% Prompts
 beamai_mcp_client:list_prompts(Pid) -> {ok, Prompts} | {error, Reason}.
+beamai_mcp_client:list_prompts(Pid, Options) -> {ok, Prompts} | {error, Reason}.
 beamai_mcp_client:get_prompt(Pid, Name, Args) -> {ok, Prompt} | {error, Reason}.
+beamai_mcp_client:get_prompt(Pid, Name, Args, Options) -> {ok, Prompt} | {error, Reason}.
 
-%% State query
+%% Skills extension (SEP-2640)
+beamai_mcp_client:skills_extension(Pid) -> {ok, Ext} | {error, Reason}.
+beamai_mcp_client:list_skills(Pid) -> {ok, Skills} | {error, Reason}.
+beamai_mcp_client:get_skill(Pid, Uri) -> {ok, Skill} | {error, Reason}.
+beamai_mcp_client:read_skill_file(Pid, Uri, Options) -> {ok, Content} | {error, Reason}.
+beamai_mcp_client:load_skill(Pid, Uri) -> {ok, Skill} | {error, Reason}.
+beamai_mcp_client:load_skill(Pid, Uri, Options) -> {ok, Skill} | {error, Reason}.
+beamai_mcp_client:read_resource_directory(Pid, Uri) -> {ok, Entries} | {error, Reason}.
+beamai_mcp_client:get_client_capabilities(Pid) -> {ok, Capabilities} | {error, Reason}.
+
+%% Extension methods
+beamai_mcp_client:request(Pid, Method, Params) -> {ok, Result} | {error, Reason}.
+beamai_mcp_client:request(Pid, Method, Params, Options) -> {ok, Result} | {error, Reason}.
+
+%% State
 beamai_mcp_client:get_state(Pid) -> {ok, State}.
 beamai_mcp_client:get_capabilities(Pid) -> {ok, Capabilities} | {error, Reason}.
 ```
@@ -81,54 +117,54 @@ beamai_mcp_client:get_capabilities(Pid) -> {ok, Capabilities} | {error, Reason}.
 ### beamai_mcp_server
 
 ```erlang
-%% Start server
+%% Lifecycle
 beamai_mcp_server:start_link(Config) -> {ok, Pid} | {error, Reason}.
-
-%% Stop server
 beamai_mcp_server:stop(Pid) -> ok.
 
-%% Handle requests
+%% Requests
 beamai_mcp_server:handle_request(Pid, Request) -> Response.
 beamai_mcp_server:handle_notification(Pid, Notification) -> ok.
 
-%% Register primitives
+%% Primitives
 beamai_mcp_server:register_tool(Pid, Tool) -> ok | {error, Reason}.
 beamai_mcp_server:register_resource(Pid, Resource) -> ok | {error, Reason}.
 beamai_mcp_server:register_prompt(Pid, Prompt) -> ok | {error, Reason}.
-
-%% Unregister primitives
 beamai_mcp_server:unregister_tool(Pid, Name) -> ok.
 beamai_mcp_server:unregister_resource(Pid, Uri) -> ok.
 beamai_mcp_server:unregister_prompt(Pid, Name) -> ok.
-
-%% Get session
-beamai_mcp_server:get_session(Pid) -> {ok, Session} | {error, Reason}.
 ```
 
 ### beamai_mcp_types
 
 ```erlang
-%% Create tool
 beamai_mcp_types:make_tool(Name, Description, InputSchema, Handler) -> #mcp_tool{}.
-
-%% Create resource
-beamai_mcp_types:make_resource(Uri, Name, Options) -> #mcp_resource{}.
-
-%% Create prompt
+beamai_mcp_types:make_tool(Name, Description, InputSchema, Handler, Options) -> #mcp_tool{}.
+beamai_mcp_types:make_resource(Uri, Name, Description, MimeType) -> #mcp_resource{}.
+beamai_mcp_types:make_resource_template(UriTemplate, Name, MimeType) -> #mcp_resource_template{}.
 beamai_mcp_types:make_prompt(Name, Description, Arguments) -> #mcp_prompt{}.
 
-%% Record to Map
 beamai_mcp_types:tool_to_map(Tool) -> Map.
 beamai_mcp_types:resource_to_map(Resource) -> Map.
+beamai_mcp_types:resource_template_to_map(ResourceTemplate) -> Map.
 beamai_mcp_types:prompt_to_map(Prompt) -> Map.
+beamai_mcp_types:server_capabilities_to_map(Capabilities) -> Map.
+beamai_mcp_types:client_capabilities_to_map(Capabilities) -> Map.
+beamai_mcp_types:with_display(Tool, Display) -> Tool.
 ```
 
-## Usage Examples
-
-### Using MCP Client (stdio transport)
+### beamai_mcp_adapter
 
 ```erlang
-%% Connect to filesystem MCP server
+%% MCP tool -> beamai tool (input_schema is passed through verbatim)
+beamai_mcp_adapter:mcp_tool_to_beamai_tool(Tool) -> beamai_tool().
+beamai_mcp_adapter:mcp_tools_to_beamai_tools(Tools) -> [beamai_tool()].
+```
+
+## Examples
+
+### Client over stdio
+
+```erlang
 {ok, Client} = beamai_mcp_client:start_link(#{
     transport => stdio,
     command => "npx",
@@ -136,45 +172,26 @@ beamai_mcp_types:prompt_to_map(Prompt) -> Map.
     client_info => #{name => <<"my-app">>, version => <<"1.0">>}
 }),
 
-%% Initialize connection
 {ok, ServerInfo} = beamai_mcp_client:initialize(Client),
-io:format("Connected to: ~s v~s~n", [
-    maps:get(name, ServerInfo),
-    maps:get(version, ServerInfo)
-]),
+{ok, Tools} = beamai_mcp_client:list_tools(Client),
 
-%% List available tools
-{ok, #{tools := Tools}} = beamai_mcp_client:list_tools(Client),
-lists:foreach(fun(Tool) ->
-    io:format("Tool: ~s - ~s~n", [
-        maps:get(name, Tool),
-        maps:get(description, Tool)
-    ])
-end, Tools),
-
-%% Call tool
 {ok, Result} = beamai_mcp_client:call_tool(Client,
     <<"read_file">>,
     #{<<"path">> => <<"/tmp/test.txt">>}
 ),
-io:format("File content: ~p~n", [Result]),
 
-%% Close client
 beamai_mcp_client:stop(Client).
 ```
 
-### Creating MCP Server
+### Server
 
 ```erlang
-%% Define tool
 EchoTool = beamai_mcp_types:make_tool(
     <<"echo">>,
     <<"Echo the input text">>,
     #{
         type => object,
-        properties => #{
-            text => #{type => string, description => <<"Text to echo">>}
-        },
+        properties => #{text => #{type => string, description => <<"Text to echo">>}},
         required => [<<"text">>]
     },
     fun(#{<<"text">> := Text}) ->
@@ -182,164 +199,137 @@ EchoTool = beamai_mcp_types:make_tool(
     end
 ),
 
-%% Define resource
-ConfigResource = beamai_mcp_types:make_resource(
-    <<"config://app/settings">>,
-    <<"Application Settings">>,
-    #{
-        description => <<"Current application configuration">>,
-        mime_type => <<"application/json">>
-    }
-),
-
-%% Start server
 {ok, Server} = beamai_mcp_server:start_link(#{
     tools => [EchoTool],
-    resources => [ConfigResource],
+    resources => [],
     prompts => [],
-    server_info => #{
-        name => <<"my-mcp-server">>,
-        version => <<"1.0.0">>
-    }
+    server_info => #{name => <<"my-mcp-server">>, version => <<"1.0.0">>}
 }),
 
-%% Handle request
-RequestJson = <<"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}">>,
-Response = beamai_mcp_server:handle_request(Server, jsx:decode(RequestJson)).
+Response = beamai_mcp_server:handle_request(Server, #{
+    <<"jsonrpc">> => <<"2.0">>, <<"id">> => 1, <<"method">> => <<"tools/list">>
+}).
 ```
 
-### Integration with Cowboy
+### Cowboy
 
 ```erlang
-%% Route configuration
 Routes = [
-    {"/mcp", beamai_mcp_cowboy_handler, #{server => Server}},
-    {"/mcp/sse", beamai_mcp_cowboy_handler, #{server => Server, transport => sse}}
+    {"/mcp", beamai_mcp_cowboy_handler, McpConfig},
+    {"/mcp/sse", beamai_mcp_cowboy_handler, McpConfig#{mode => sse_init}},
+    {"/mcp/sse/message", beamai_mcp_cowboy_handler, McpConfig#{mode => sse_message}}
 ],
 
-%% Start HTTP server
-{ok, _} = cowboy:start_clear(mcp_http,
-    [{port, 8080}],
-    #{env => #{dispatch => cowboy_router:compile([{'_', Routes}])}}
-).
+{ok, _} = cowboy:start_clear(mcp_http, [{port, 8080}],
+    #{env => #{dispatch => cowboy_router:compile([{'_', Routes}])}}).
 ```
 
-### Connecting via HTTP Transport
+### Skills extension (SEP-2640)
 
 ```erlang
-%% Connect to HTTP MCP server
-{ok, Client} = beamai_mcp_client:start_link(#{
-    transport => http,
-    url => <<"https://example.com/mcp">>,
-    timeout => 30000,
-    tls_opts => [{verify, verify_peer}, {cacerts, public_key:cacerts_get()}],
-    client_info => #{<<"name">> => <<"http-client">>, <<"version">> => <<"1.0">>}
+%% Server side: declare skills (in-memory definitions or a directory on disk)
+{ok, Server} = beamai_mcp_server:start_link(#{
+    tools => [EchoTool],
+    skills_dir => "/srv/skills",      %% or skills => [beamai_mcp_skills:skill(...)]
+    skills_options => #{parse_yaml => fun beamai_mcp_frontmatter:parse/1},
+    server_info => #{name => <<"my-mcp-server">>, version => <<"1.0.0">>}
 }),
 
-{ok, Tools} = beamai_mcp_client:list_tools(Client).
+%% Client side: declare the extension first, then read the catalog
+{ok, Client} = beamai_mcp_client:start_link(#{
+    transport => http, url => <<"http://localhost:8080/mcp">>,
+    client_capabilities => #{extensions => #{<<"io.modelcontextprotocol/skills">> => #{}}}
+}),
+
+{ok, Skills} = beamai_mcp_client:list_skills(Client),
+{ok, Skill} = beamai_mcp_client:get_skill(Client, <<"skill://my-skill/SKILL.md">>),
+{ok, Loaded} = beamai_mcp_client:load_skill(Client, <<"skill://my-skill/SKILL.md">>).
 ```
 
-### Pagination Query
+The client verifies the `digest` / `size` of every fetched file, compares the `SKILL.md`
+frontmatter field by field with the catalog entry, and refuses files outside the catalog. Limits are
+512 files / 16 MiB; a `"dynamic"` skill only loads with `allow_dynamic => true`. A failed check
+returns `{error, {skill_verification_failed, Reason, Detail}}`.
 
-```erlang
-%% List tools (with pagination)
-{ok, Result1} = beamai_mcp_client:list_tools(Client, #{cursor => undefined}),
-#{tools := Tools1, next_cursor := NextCursor} = Result1,
+## Configuration
 
-%% Get next page
-case NextCursor of
-    undefined ->
-        %% No more data
-        ok;
-    Cursor ->
-        {ok, Result2} = beamai_mcp_client:list_tools(Client, #{cursor => Cursor}),
-        #{tools := Tools2} = Result2
-end.
-```
-
-### Resource Subscription
-
-```erlang
-%% Subscribe to resource changes
-ok = beamai_mcp_client:subscribe_resource(Client, <<"file:///tmp/config.json">>),
-
-%% Handle notifications (in client process)
-handle_info({mcp_notification, <<"notifications/resources/updated">>, Params}, State) ->
-    Uri = maps:get(uri, Params),
-    io:format("Resource updated: ~s~n", [Uri]),
-    %% Re-read resource
-    {ok, Contents} = beamai_mcp_client:read_resource(Client, Uri),
-    {noreply, State};
-
-%% Unsubscribe
-ok = beamai_mcp_client:unsubscribe_resource(Client, <<"file:///tmp/config.json">>).
-```
-
-## Configuration Options
-
-### Client Configuration
+### Client
 
 ```erlang
 Config = #{
-    %% Transport layer configuration
     transport => stdio | http | sse,
 
-    %% stdio transport options
+    %% stdio
     command => "npx",
     args => ["-y", "@modelcontextprotocol/server-xxx"],
     env => #{<<"KEY">> => <<"value">>},
 
-    %% HTTP transport options
-    base_url => <<"http://localhost:8080">>,
+    %% http / sse
+    url => <<"http://localhost:8080/mcp">>,
     headers => [{<<"Authorization">>, <<"Bearer xxx">>}],
-
-    %% Client information
-    client_info => #{
-        name => <<"client-name">>,
-        version => <<"1.0.0">>
-    },
-
-    %% Timeout settings
     timeout => 30000,
 
-    %% Capability declaration
-    capabilities => #{
+    client_info => #{name => <<"client-name">>, version => <<"1.0.0">>},
+
+    %% Capability declaration (wire shape)
+    client_capabilities => #{
         roots => #{listChanged => true},
-        sampling => #{}
-    }
+        sampling => #{},
+        elicitation => #{form => #{}, url => #{}}
+    },
+    extensions => #{<<"io.modelcontextprotocol/skills">> => #{}},
+    trace_context => fun() -> #{traceparent => <<"...">>} end,
+
+    %% Response cache
+    response_cache => true,
+    cache_max_entries => 512
 }.
 ```
 
-### Server Configuration
+### Server
 
 ```erlang
 Config = #{
-    %% Primitive lists
     tools => [Tool1, Tool2],
     resources => [Resource1, Resource2],
     prompts => [Prompt1, Prompt2],
 
-    %% Server information
-    server_info => #{
-        name => <<"server-name">>,
-        version => <<"1.0.0">>
-    },
+    server_info => #{name => <<"server-name">>, version => <<"1.0.0">>},
 
-    %% Capability declaration
     capabilities => #{
         tools => #{listChanged => true},
         resources => #{subscribe => true, listChanged => true},
         prompts => #{listChanged => true}
-    }
+    },
+
+    %% Push hub (broadcast; without it there is no listChanged and no push stream)
+    subscription_registry => Pid,
+    push => true,               %% or false to force listChanged off
+    heartbeat_ms => 15000,      %% push-stream heartbeat; infinity disables it
+
+    %% Tool error hook: fun(Info) -> binary() | map() | default
+    on_tool_error => fun(Info) -> default end,
+
+    %% Extension methods and completion
+    methods => #{<<"my/method">> => fun(Params) -> {ok, #{}} end},
+    complete => fun(#{ref, argument, context}) -> {ok, #{}} end,
+
+    %% Skills extension (SEP-2640)
+    skills => [SkillDef],
+    skills_dir => "/srv/skills",
+    skills_options => #{},
+    skills_page_size => 100,
+
+    %% Browser Origin policy (unchecked by default)
+    origin_allowed => loopback
 }.
 ```
 
 ## Dependencies
 
 - beamai_core
-- jsx
-- gun (backend for the HTTP/SSE transports; not needed for stdio-only use)
-- cowboy (optional, only for the server-side beamai_mcp_cowboy_handler)
+- gun (backend for the HTTP / SSE transports; not needed for stdio only)
+- cowboy (optional, only for the server-side `beamai_mcp_cowboy_handler`)
 
 ## License
 

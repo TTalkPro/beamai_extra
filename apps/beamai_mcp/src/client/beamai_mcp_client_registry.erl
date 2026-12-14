@@ -37,6 +37,26 @@
 %%% [Pid] = beamai_mcp_client_registry:list_client_pids().
 %%% ```
 %%%
+%%% == 服务器池：不可达冷却 + 客户端作用域 ==
+%%%
+%%% register_server/3 只登记连接配置，用到时才连（`with_server/2'、
+%%% `call_server_tool/3,4'）：
+%%%
+%%% - **冷却**：连不上（握手失败、调用时传输层断开——不是 server 回的 JSON-RPC
+%%%   错误）⇒ 该 server 标成不可达 `cooldown_ms'（缺省 30000）；冷却期内的调用
+%%%   直接回 `{error, {cooling_down, Name, RemainingMs, LastError}}'，不再碰网络。
+%%%   冷却过后下一次调用再试。
+%%% - **作用域** `client_scope'：`shared'（缺省，每个 server 一个长连接客户端，
+%%%   掉线后下次调用重连）或 `per_call'（每次调用新建、连、调、停——给按请求
+%%%   鉴权 / 无状态网关）。
+%%%
+%%% ```erlang
+%%% ok = beamai_mcp_client_registry:register_server(<<"fs">>, ClientConfig,
+%%%          #{cooldown_ms => 10000, client_scope => shared}),
+%%% {ok, Result} = beamai_mcp_client_registry:call_server_tool(
+%%%                    <<"fs">>, <<"read_file">>, #{<<"path">> => <<"/tmp/a">>}).
+%%% ```
+%%%
 %%% @end
 %%%-------------------------------------------------------------------
 -module(beamai_mcp_client_registry).
@@ -76,6 +96,17 @@
     start_and_register/3
 ]).
 
+%% 服务器池（懒连接 + 不可达冷却 + 客户端作用域）
+-export([
+    register_server/2,
+    register_server/3,
+    unregister_server/1,
+    with_server/2,
+    call_server_tool/3,
+    call_server_tool/4,
+    server_status/1
+]).
+
 %%====================================================================
 %% gen_server 回调
 %%====================================================================
@@ -111,6 +142,8 @@
 
 -define(SERVER, ?MODULE).
 -define(TABLE, beamai_mcp_clients).
+-define(DEFAULT_COOLDOWN_MS, 30000).
+-define(DEFAULT_CONNECT_TIMEOUT, 10000).
 
 %%====================================================================
 %% API 函数
@@ -202,13 +235,145 @@ start_and_register(Name, ClientConfig, RegistryOpts) ->
             {error, {start_failed, Reason}}
     end.
 
+%% @doc 登记一个懒连接的 MCP server（缺省 shared 作用域、30 秒冷却）。
+-spec register_server(client_name(), map()) -> ok | {error, term()}.
+register_server(Name, ClientConfig) ->
+    register_server(Name, ClientConfig, #{}).
+
+%% @doc 登记一个懒连接的 MCP server。
+%%
+%% Opts：`cooldown_ms'（缺省 30000）、`client_scope'（`shared' | `per_call'，
+%% 缺省 shared）、`connect_timeout'（握手等待，缺省 10000）。
+-spec register_server(client_name(), map(), map()) -> ok | {error, term()}.
+register_server(Name, ClientConfig, Opts) when is_map(ClientConfig), is_map(Opts) ->
+    case maps:get(client_scope, Opts, shared) of
+        Scope when Scope =:= shared; Scope =:= per_call ->
+            gen_server:call(?SERVER, {register_server, Name, ClientConfig,
+                                      Opts#{client_scope => Scope}});
+        Other ->
+            {error, {invalid_client_scope, Other}}
+    end.
+
+%% @doc 注销池里的 server（shared 客户端随之停掉）。
+-spec unregister_server(client_name()) -> ok | {error, not_found}.
+unregister_server(Name) ->
+    gen_server:call(?SERVER, {unregister_server, Name}).
+
+%% @doc 按作用域拿一个已连接的客户端跑 Fun。
+%%
+%% 冷却中 ⇒ `{error, {cooling_down, Name, RemainingMs, LastError}}'；连不上 ⇒
+%% `{error, {connection_failed, Reason}}' 并进入冷却。Fun 的结果若是传输层
+%% 失败（`{error, {connection_failed | not_connected, _}}'）同样进入冷却；
+%% server 回的 JSON-RPC 错误说明它活着，不冷却。
+-spec with_server(client_name(), fun((pid()) -> term())) -> term().
+with_server(Name, Fun) when is_function(Fun, 1) ->
+    case gen_server:call(?SERVER, {checkout_server, Name}) of
+        {ok, Pid} ->
+            run_on_client(Name, shared, Pid, Fun);
+        {start, Config, Scope, Timeout} ->
+            case start_pool_client(Config, Timeout) of
+                {ok, Pid} when Scope =:= per_call ->
+                    try
+                        run_on_client(Name, per_call, Pid, Fun)
+                    after
+                        stop_pool_client(Pid)
+                    end;
+                {ok, Pid} ->
+                    case gen_server:call(?SERVER, {server_up, Name, Pid}) of
+                        {ok, Pid} ->
+                            run_on_client(Name, shared, Pid, Fun);
+                        {ok, Existing} ->
+                            %% 并发起了两个：用先登记的那个，停掉自己的
+                            stop_pool_client(Pid),
+                            run_on_client(Name, shared, Existing, Fun);
+                        {error, _} = Error ->
+                            stop_pool_client(Pid),
+                            Error
+                    end;
+                {error, Reason} ->
+                    gen_server:call(?SERVER, {server_down, Name, undefined,
+                                              Reason}),
+                    {error, {connection_failed, Reason}}
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% @doc 经池调用工具（缺省工具超时）。
+-spec call_server_tool(client_name(), binary(), map()) -> {ok, term()} | {error, term()}.
+call_server_tool(Name, Tool, Args) ->
+    call_server_tool(Name, Tool, Args, 60000).
+
+%% @doc 经池调用工具（指定超时）。
+-spec call_server_tool(client_name(), binary(), map(), timeout()) -> {ok, term()} | {error, term()}.
+call_server_tool(Name, Tool, Args, Timeout) ->
+    with_server(Name, fun(Pid) ->
+        beamai_mcp_client:call_tool(Pid, Tool, Args, Timeout)
+    end).
+
+%% @doc 池里某个 server 的状态：`idle'（未连）/ `up' / `cooling_down'。
+-spec server_status(client_name()) -> {ok, map()} | {error, not_found}.
+server_status(Name) ->
+    gen_server:call(?SERVER, {server_status, Name}).
+
+%% @private 跑 Fun；传输层失败 ⇒ 标记冷却（shared 客户端随之丢弃）。
+run_on_client(Name, Scope, Pid, Fun) ->
+    Result = try Fun(Pid)
+             catch
+                 exit:{noproc, _} -> {error, {connection_failed, noproc}};
+                 exit:{{shutdown, _} = R, _} -> {error, {connection_failed, R}};
+                 exit:{normal, _} -> {error, {connection_failed, normal}}
+             end,
+    case transport_failure(Result) of
+        {true, Reason} ->
+            Down = case Scope of
+                shared -> Pid;
+                per_call -> undefined
+            end,
+            gen_server:call(?SERVER, {server_down, Name, Down, Reason});
+        false ->
+            ok
+    end,
+    Result.
+
+transport_failure({error, {connection_failed, Reason}}) -> {true, Reason};
+transport_failure({error, {not_connected, Reason}}) -> {true, Reason};
+transport_failure(_) -> false.
+
+start_pool_client(Config, Timeout) ->
+    case beamai_mcp_client_sup:start_client(Config#{auto_connect => true}) of
+        {ok, Pid} ->
+            case catch beamai_mcp_client:await_connected(Pid, Timeout) of
+                ok -> {ok, Pid};
+                {error, {connection_failed, Reason}} ->
+                    stop_pool_client(Pid),
+                    {error, Reason};
+                {error, Reason} ->
+                    stop_pool_client(Pid),
+                    {error, Reason};
+                {'EXIT', Reason} ->
+                    stop_pool_client(Pid),
+                    {error, Reason}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+stop_pool_client(Pid) ->
+    catch beamai_mcp_client_sup:stop_client(Pid),
+    ok.
+
 %%====================================================================
 %% gen_server 回调
 %%====================================================================
 
 -record(state, {
     clients :: #{client_name() => client_info()},
-    pid_to_name :: #{pid() => client_name()}
+    pid_to_name :: #{pid() => client_name()},
+    %% 服务器池：Name => #{config, cooldown_ms, client_scope, connect_timeout,
+    %% client => pid() | undefined, down_until => integer() | undefined,
+    %% last_error => term()}
+    servers = #{} :: #{client_name() => map()}
 }).
 
 init([]) ->
@@ -218,6 +383,118 @@ init([]) ->
         pid_to_name = #{}
     },
     {ok, State}.
+
+handle_call({register_server, Name, Config, Opts}, _From,
+            #state{servers = Servers} = State) ->
+    case maps:is_key(Name, Servers) of
+        true ->
+            {reply, {error, {already_registered, Name}}, State};
+        false ->
+            Entry = #{
+                config => Config,
+                cooldown_ms => maps:get(cooldown_ms, Opts, ?DEFAULT_COOLDOWN_MS),
+                client_scope => maps:get(client_scope, Opts, shared),
+                connect_timeout => maps:get(connect_timeout, Opts,
+                                            ?DEFAULT_CONNECT_TIMEOUT),
+                client => undefined,
+                down_until => undefined,
+                last_error => undefined
+            },
+            {reply, ok, State#state{servers = Servers#{Name => Entry}}}
+    end;
+
+handle_call({unregister_server, Name}, _From, #state{servers = Servers} = State) ->
+    case maps:take(Name, Servers) of
+        {#{client := Pid}, Rest} ->
+            case is_pid(Pid) of
+                true -> stop_pool_client(Pid);
+                false -> ok
+            end,
+            {reply, ok, State#state{servers = Rest}};
+        error ->
+            {reply, {error, not_found}, State}
+    end;
+
+handle_call({checkout_server, Name}, _From, #state{servers = Servers} = State) ->
+    case maps:find(Name, Servers) of
+        error ->
+            {reply, {error, not_found}, State};
+        {ok, Entry} ->
+            Now = erlang:monotonic_time(millisecond),
+            #{down_until := Until, client := Client, client_scope := Scope,
+              config := Config, connect_timeout := Timeout,
+              last_error := LastError} = Entry,
+            if
+                is_integer(Until), Until > Now ->
+                    {reply, {error, {cooling_down, Name, Until - Now,
+                                     LastError}}, State};
+                Scope =:= shared, is_pid(Client) ->
+                    case is_process_alive(Client) of
+                        true ->
+                            {reply, {ok, Client}, State};
+                        false ->
+                            Entry1 = Entry#{client => undefined},
+                            {reply, {start, Config, Scope, Timeout},
+                             State#state{servers = Servers#{Name => Entry1}}}
+                    end;
+                true ->
+                    {reply, {start, Config, Scope, Timeout}, State}
+            end
+    end;
+
+handle_call({server_up, Name, Pid}, _From, #state{servers = Servers} = State) ->
+    case maps:find(Name, Servers) of
+        error ->
+            {reply, {error, not_found}, State};
+        {ok, #{client := Existing}} when is_pid(Existing) ->
+            case is_process_alive(Existing) of
+                true -> {reply, {ok, Existing}, State};
+                false -> {reply, {ok, Pid}, put_client(Name, Pid, State)}
+            end;
+        {ok, _} ->
+            {reply, {ok, Pid}, put_client(Name, Pid, State)}
+    end;
+
+handle_call({server_down, Name, Pid, Reason}, _From,
+            #state{servers = Servers} = State) ->
+    case maps:find(Name, Servers) of
+        error ->
+            {reply, ok, State};
+        {ok, #{cooldown_ms := Cooldown, client := Client} = Entry} ->
+            logger:warning("MCP server ~p unreachable, cooling down ~p ms: ~p",
+                           [Name, Cooldown, Reason]),
+            Client1 = case Pid =/= undefined andalso Client =:= Pid of
+                true -> stop_pool_client(Pid), undefined;
+                false -> Client
+            end,
+            Entry1 = Entry#{
+                client => Client1,
+                down_until => erlang:monotonic_time(millisecond) + Cooldown,
+                last_error => Reason
+            },
+            {reply, ok, State#state{servers = Servers#{Name => Entry1}}}
+    end;
+
+handle_call({server_status, Name}, _From, #state{servers = Servers} = State) ->
+    case maps:find(Name, Servers) of
+        error ->
+            {reply, {error, not_found}, State};
+        {ok, #{down_until := Until, client := Client, client_scope := Scope,
+               last_error := LastError}} ->
+            Now = erlang:monotonic_time(millisecond),
+            Status = if
+                is_integer(Until), Until > Now -> cooling_down;
+                is_pid(Client) -> up;
+                true -> idle
+            end,
+            Remaining = case Status of
+                cooling_down -> Until - Now;
+                _ -> 0
+            end,
+            {reply, {ok, #{status => Status, client_scope => Scope,
+                           cooldown_remaining_ms => Remaining,
+                           last_error => LastError}}, State}
+    end;
 
 handle_call({register, Name, Pid, Opts}, _From, State) ->
     #state{clients = Clients, pid_to_name = PidToName} = State,
@@ -329,7 +606,9 @@ handle_cast(_Msg, State) ->
     {noreply, State}.
 
 %% @doc 处理客户端进程退出
-handle_info({'DOWN', _MonitorRef, process, Pid, _Reason}, State) ->
+handle_info({'DOWN', _MonitorRef, process, Pid, _Reason}, State0) ->
+    %% 池里的 shared 客户端死了：清掉，下次调用重连
+    State = clear_pool_client(Pid, State0),
     %% 自动清理已死亡的客户端
     case do_unregister(Pid, State) of
         {ok, NewState} ->
@@ -351,6 +630,19 @@ code_change(_OldVsn, State, _Extra) ->
 %%====================================================================
 %% 内部函数
 %%====================================================================
+
+%% @private 池里登记 shared 客户端并监控它。
+put_client(Name, Pid, #state{servers = Servers} = State) ->
+    erlang:monitor(process, Pid),
+    Entry = maps:get(Name, Servers),
+    State#state{servers = Servers#{Name => Entry#{client => Pid,
+                                                  down_until => undefined}}}.
+
+clear_pool_client(Pid, #state{servers = Servers} = State) ->
+    State#state{servers = maps:map(fun(_Name, #{client := C} = E) when C =:= Pid ->
+                                           E#{client => undefined};
+                                      (_Name, E) -> E
+                                   end, Servers)}.
 
 %% @private 执行注销操作
 -spec do_unregister(client_name() | pid(), #state{}) ->

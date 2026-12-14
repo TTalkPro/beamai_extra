@@ -32,6 +32,45 @@
 %%%                                           #{<<"path">> => <<"/tmp/test.txt">>}).
 %%% ```
 %%%
+%%% == 可选配置 ==
+%%%
+%%% - `client_capabilities'：声明的客户端能力（wire 形状的 map）。modern 请求
+%%%   放进 `_meta' 的 clientCapabilities，legacy 放进 initialize。缺省：legacy
+%%%   沿用 roots + sampling；modern 在配了 `input_required_handler' 时声明
+%%%   elicitation（form + url）/ sampling / roots（handler 负责答这些请求），
+%%%   否则为空——服务端的 -32021 能力闸据此判断。
+%%% - `extensions'：`#{ExtensionId => Settings}'，并进能力的 `extensions'。
+%%% - `trace_context'：W3C Trace Context（SEP-414），map 或零参函数（每条请求
+%%%   现取当前 span）；只放行 traceparent / tracestate / baggage 三个键进 `_meta'。
+%%% - `response_cache'（缺省 true）/ `cache_max_entries'（缺省 512）：按服务端
+%%%   的 ttlMs / cacheScope 缓存可缓存方法的结果（进程私有 ETS）；收到
+%%%   list_changed / resources/updated 通知时失效对应条目。
+%%% - tools/list 拿到的 inputSchema 会被记住：之后 modern 的 tools/call 按
+%%%   `x-mcp-header' 声明自动带 `Mcp-Param-*' 头（HTTP 传输）。
+%%%
+%%% == Skills 扩展（SEP-2640）==
+%%%
+%%% `list_skills/1'、`get_skill/2'、`read_skill_file/3'、`load_skill/2,3'、
+%%% `read_resource_directory/2' 在调用方进程里跑，规范写成 MUST 的宿主义务里
+%%% **取回与核对**这一半落在这里：
+%%%
+%%% - 没看到 server 的声明就不发 `skills/*'（本地回
+%%%   `{error, {extension_not_declared, server, Ext}}'）；本端也要在 `extensions'
+%%%   选项里声明它（`#{<<"io.modelcontextprotocol/skills">> => #{}}'），否则本地回
+%%%   `{error, {extension_not_declared, client, Ext}}'——不声明服务端会回 -32021；
+%%%   server 没声明 `directoryRead: true' 时不发目录读取；
+%%% - 清单项形状不合规的：`list_skills' 丢掉并记 warning，`get_skill' 报错；
+%%% - 每个取回的文件核对 `digest' 与 `size'；清单外的文件本地就拒；
+%%% - `SKILL.md' 的 frontmatter 与清单项逐字段相等；
+%%% - 不预取：`load_skill' 只取 `SKILL.md'，附属文件用到才 `read_skill_file'；
+%%% - 上限 512 文件 / 16 MiB；`"dynamic"' 的 skill 没有内容完整性，要
+%%%   `allow_dynamic => true' 才加载。
+%%%
+%%% 核对不过一律是 `{error, {skill_verification_failed, Reason, Detail}}'：这份
+%%% 内容**不能用**，恢复办法是 `get_skill/2' 取当前清单项再来。规范留给宿主的
+%%% 策略（标注来源 server、按 (server, uri) 记身份、审批与清单绑定、忽略
+%%% `allowed-tools' 这类放宽权限的 frontmatter）不在本模块里。
+%%%
 %%% @end
 %%%-------------------------------------------------------------------
 -module(beamai_mcp_client).
@@ -90,7 +129,28 @@
 %% 状态查询
 -export([
     get_state/1,
-    get_capabilities/1
+    get_capabilities/1,
+    get_client_capabilities/1
+]).
+
+%% Skills 扩展（SEP-2640）
+-export([
+    skills_extension/1,
+    list_skills/1,
+    get_skill/2,
+    read_skill_file/3,
+    load_skill/2,
+    load_skill/3,
+    read_resource_directory/2
+]).
+
+%% 通用请求 / completion / 缓存
+-export([
+    request/3,
+    request/4,
+    complete/3,
+    complete/4,
+    invalidate_cache/1
 ]).
 
 %%====================================================================
@@ -140,6 +200,15 @@
         #{term() => #{method := binary(), params := map(),
                       rounds := pos_integer()}},
     modern_protocol = false :: boolean(),
+    %% 声明的客户端能力（wire map；undefined = 按时代取缺省）
+    client_capabilities = undefined :: map() | undefined,
+    extensions = #{} :: map(),
+    trace_context = undefined :: map() | fun(() -> map()) | undefined,
+    %% 结果缓存（进程私有 ETS；undefined = 关闭）
+    cache = undefined :: ets:tid() | undefined,
+    cache_max_entries = 512 :: pos_integer(),
+    %% tools/list 拿到的 inputSchema（按工具名），用于 Mcp-Param-* 头
+    tool_schemas = #{} :: #{binary() => map()},
     %% 超时配置
     init_timeout :: pos_integer(),
     default_timeout :: pos_integer(),
@@ -259,6 +328,165 @@ get_state(Pid) ->
 get_capabilities(Pid) ->
     gen_statem:call(Pid, get_capabilities).
 
+%% @doc 本端声明的客户端能力（modern 放进请求信封、legacy 放进 initialize 的那一份）。
+-spec get_client_capabilities(pid()) -> {ok, map()} | {error, term()}.
+get_client_capabilities(Pid) ->
+    gen_statem:call(Pid, get_client_capabilities).
+
+%% @doc 按方法名发任意请求（扩展方法、skills/*、completion 等）。
+%%
+%% 结果与其它 API 一样去掉 modern 信封；可缓存方法同样走结果缓存。
+-spec request(pid(), binary(), map()) -> {ok, map()} | {error, term()}.
+request(Pid, Method, Params) ->
+    request(Pid, Method, Params, ?MCP_DEFAULT_TIMEOUT).
+
+%% @doc 同 request/3，指定超时。
+-spec request(pid(), binary(), map(), timeout()) -> {ok, map()} | {error, term()}.
+request(Pid, Method, Params, Timeout) when is_binary(Method), is_map(Params) ->
+    gen_statem:call(Pid, {request, Method, Params}, Timeout).
+
+%% @doc `completion/complete'：Ref 如 `#{<<"type">> => <<"ref/prompt">>,
+%% <<"name">> => ...}'，Argument 如 `#{<<"name">> => ..., <<"value">> => ...}'。
+-spec complete(pid(), map(), map()) -> {ok, map()} | {error, term()}.
+complete(Pid, Ref, Argument) ->
+    complete(Pid, Ref, Argument, undefined).
+
+%% @doc 同 complete/3，另带 `context'（如已填的其它参数 `#{<<"arguments">> => ...}'）。
+-spec complete(pid(), map(), map(), map() | undefined) -> {ok, map()} | {error, term()}.
+complete(Pid, Ref, Argument, Context) when is_map(Ref), is_map(Argument) ->
+    Params0 = #{<<"ref">> => Ref, <<"argument">> => Argument},
+    Params = case Context of
+        undefined -> Params0;
+        _ when is_map(Context) -> Params0#{<<"context">> => Context}
+    end,
+    request(Pid, ?MCP_METHOD_COMPLETION_COMPLETE, Params).
+
+%%--------------------------------------------------------------------
+%% Skills 扩展（SEP-2640）
+%%--------------------------------------------------------------------
+
+%% @doc server 声明的 Skills 扩展设置（如 `#{<<"directoryRead">> => true}'）。
+%%
+%% server 没声明 ⇒ `{error, {extension_not_declared, server, ExtensionId}}'。
+-spec skills_extension(pid()) -> {ok, map()} | {error, term()}.
+skills_extension(Pid) ->
+    case get_capabilities(Pid) of
+        {ok, Caps} ->
+            Extensions = case maps:get(<<"extensions">>, Caps, #{}) of
+                E when is_map(E) -> E;
+                _ -> #{}
+            end,
+            case maps:get(?MCP_EXTENSION_SKILLS, Extensions, undefined) of
+                undefined ->
+                    {error, {extension_not_declared, server, ?MCP_EXTENSION_SKILLS}};
+                Settings when is_map(Settings) ->
+                    {ok, Settings};
+                _ ->
+                    {ok, #{}}
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% @doc `skills/list' → 全部清单项（翻页取全；形状不合规的项丢掉并记 warning）。
+%%
+%% 空的或不全的清单**不能**当作「这个 server 没有 skill」：按 URI 加载始终可用。
+-spec list_skills(pid()) -> {ok, [map()]} | {error, term()}.
+list_skills(Pid) ->
+    case ensure_skills(Pid) of
+        {ok, _} ->
+            case paginate(Pid, ?MCP_METHOD_SKILLS_LIST, #{}, <<"skills">>) of
+                {ok, Entries} ->
+                    {ok, lists:filtermap(fun valid_listed_entry/1, Entries)};
+                {error, _} = Error ->
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% @doc `skills/get' → 一个清单项（当前快照）。
+%%
+%% 形状不合规 ⇒ `{error, {skill_verification_failed, bad_entry, _}}'；不认识的
+%% URI 是协议错误（`-32602'，原样返回）。
+-spec get_skill(pid(), binary()) -> {ok, map()} | {error, term()}.
+get_skill(Pid, Uri) when is_binary(Uri) ->
+    case ensure_skills(Pid) of
+        {ok, _} ->
+            case request(Pid, ?MCP_METHOD_SKILLS_GET, #{<<"uri">> => Uri}) of
+                {ok, #{<<"skill">> := Entry}} ->
+                    beamai_mcp_skills:validate_entry(Entry);
+                {ok, _Other} ->
+                    beamai_mcp_skills:validate_entry(undefined);
+                {error, _} = Error ->
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% @doc 读 skill 的一个文件并核对：URI 必须在清单项的 `resources' 里，字节数与
+%% SHA-256 都要对上（`"dynamic"' 的项无从核对，只确认在 skill 目录之内）。
+%%
+%% 清单外的文件本地就拒、不发请求。读取绕过结果缓存。返回
+%% `#{uri, bytes, mime_type}'，文本内容另有 `text'。
+-spec read_skill_file(pid(), map(), binary()) -> {ok, map()} | {error, term()}.
+read_skill_file(Pid, Entry, Uri) when is_map(Entry), is_binary(Uri) ->
+    case ensure_skills(Pid) of
+        {ok, _} ->
+            case listed_file(Entry, Uri) of
+                ok -> fetch_skill_file(Pid, Entry, Uri);
+                {error, _} = Error -> Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% @doc 同 `load_skill/3'，不带选项。
+-spec load_skill(pid(), binary() | map()) -> {ok, map()} | {error, term()}.
+load_skill(Pid, UriOrEntry) ->
+    load_skill(Pid, UriOrEntry, #{}).
+
+%% @doc 加载一个 skill：给 `SKILL.md' 的 URI（先 `skills/get' 取清单项）或已经拿到的清单项。
+%%
+%% 做完规范要求宿主做的几件事：清单项形状、上限、`SKILL.md' 的 digest / size、
+%% frontmatter 逐字段相等。**只取 `SKILL.md'**，附属文件用到再 `read_skill_file/3'。
+%% 返回 `#{entry, uri, skill_md, frontmatter}'。
+%%
+%% Opts：`max_files' / `max_bytes'（改上限）、`parse_yaml'（换完整的 YAML 解析器）、
+%% `allow_dynamic'（缺省 false：`"dynamic"' 的 skill 要显式同意才加载）。
+-spec load_skill(pid(), binary() | map(), map()) -> {ok, map()} | {error, term()}.
+load_skill(Pid, UriOrEntry, Opts) when is_map(Opts) ->
+    Fetched = case UriOrEntry of
+        Uri when is_binary(Uri) -> get_skill(Pid, Uri);
+        Entry -> beamai_mcp_skills:validate_entry(Entry)
+    end,
+    case Fetched of
+        {ok, ValidEntry} -> load_valid_skill(Pid, ValidEntry, Opts);
+        {error, _} = Error -> Error
+    end.
+
+%% @doc `resources/directory/read' → 直接子项（文件与子目录；翻页取全）。
+%%
+%% server 没声明 `directoryRead: true' ⇒ 本地回 `{error, directory_read_not_declared}'。
+%% 目录里列出的文件**不扩充**手上的清单：清单里没有的文件不能读，要先 `get_skill/2' 刷新。
+-spec read_resource_directory(pid(), binary()) -> {ok, [map()]} | {error, term()}.
+read_resource_directory(Pid, Uri) when is_binary(Uri) ->
+    case ensure_skills(Pid) of
+        {ok, #{<<"directoryRead">> := true}} ->
+            paginate(Pid, ?MCP_METHOD_RESOURCES_DIRECTORY_READ,
+                     #{<<"uri">> => Uri}, <<"resources">>);
+        {ok, _} ->
+            {error, directory_read_not_declared};
+        {error, _} = Error ->
+            Error
+    end.
+
+%% @doc 清空这个客户端的结果缓存。
+-spec invalidate_cache(pid()) -> ok.
+invalidate_cache(Pid) ->
+    gen_statem:call(Pid, invalidate_cache).
+
 %%====================================================================
 %% gen_statem 回调
 %%====================================================================
@@ -286,7 +514,28 @@ init(Config) ->
         input_required_handler = maps:get(input_required_handler, Config,
                                          undefined),
         max_input_rounds = MaxInputRounds,
-        modern_protocol = maps:get(protocol_mode, Config, modern) =:= modern
+        modern_protocol = maps:get(protocol_mode, Config, modern) =:= modern,
+        client_capabilities = case maps:get(client_capabilities, Config,
+                                            undefined) of
+            Caps when is_map(Caps) -> Caps;
+            _ -> undefined
+        end,
+        extensions = case maps:get(extensions, Config, #{}) of
+            Ext when is_map(Ext) -> Ext;
+            _ -> #{}
+        end,
+        trace_context = case maps:get(trace_context, Config, undefined) of
+            TC when is_map(TC); is_function(TC, 0) -> TC;
+            _ -> undefined
+        end,
+        cache = case maps:get(response_cache, Config, true) of
+            false -> undefined;
+            _ -> ets:new(beamai_mcp_client_cache, [set, private])
+        end,
+        cache_max_entries = case maps:get(cache_max_entries, Config, 512) of
+            Max when is_integer(Max), Max > 0 -> Max;
+            _ -> 512
+        end
     },
 
     %% 自动连接
@@ -540,6 +789,24 @@ connected({call, From}, {get_prompt, Name, Arguments}, Data) ->
                         #{<<"name">> => Name, <<"arguments">> => Arguments},
                         From, Data);
 
+connected({call, From}, {request, Method, Params}, Data) ->
+    handle_call_request(Method, Params, From, Data);
+
+%% 不读也不写结果缓存（skill 文件：要缓存就缓存核对过的字节）
+connected({call, From}, {request_uncached, Method, Params}, Data) ->
+    send_call_request(Method, Params, From, Data, bypass);
+
+connected({call, From}, get_client_capabilities, Data) ->
+    Caps = case Data#data.modern_protocol of
+        true -> modern_capabilities(Data);
+        false -> legacy_capabilities(Data)
+    end,
+    {keep_state, Data, [{reply, From, {ok, Caps}}]};
+
+connected({call, From}, invalidate_cache, Data) ->
+    cache_clear(Data),
+    {keep_state, Data, [{reply, From, ok}]};
+
 %% 未识别的 call 要回复而不是崩：没有这条子句，`initialize/1' 打到已连接的
 %% 客户端就是 function_clause——客户端进程崩掉，调用方还卡在 gen_statem:call 里。
 connected({call, From}, Unsupported, Data) ->
@@ -569,10 +836,22 @@ connected(info, Msg, Data) ->
 -spec handle_call_request(binary(), map(), gen_statem:from(), #data{}) ->
     gen_statem:event_handler_result(atom()).
 handle_call_request(Method, Params, From, Data) ->
+    case cache_lookup(Method, Params, Data) of
+        {hit, Result} ->
+            {keep_state, Data, [{reply, From, normalize_result({ok, Result})}]};
+        miss ->
+            send_call_request(Method, Params, From, Data)
+    end.
+
+send_call_request(Method, Params, From, Data) ->
+    send_call_request(Method, Params, From, Data, use).
+
+send_call_request(Method, Params, From, Data, CacheMode) ->
     case send_request(Method, Params, From, Data) of
         {ok, NewData} ->
             ReqId = NewData#data.request_id - 1,
-            Context = #{method => Method, params => Params, rounds => 1},
+            Context = #{method => Method, params => Params, rounds => 1,
+                        cache => CacheMode},
             {keep_state, NewData#data{
                 pending_contexts =
                     (Data#data.pending_contexts)#{ReqId => Context}}};
@@ -593,10 +872,39 @@ handle_client_response(ReqId, Response, From,
         when element(1, Result) =:= ok ->
             handle_input_required(
                 ReqId, element(2, Result), Context, From, Remaining, Data);
-        {_, Remaining} ->
-            {Data#data{pending_contexts = Remaining},
-             {reply, normalize_result(Result)}}
+        {Context, Remaining} ->
+            Data1 = remember_result(Context, Result, Data),
+            {Data1#data{pending_contexts = Remaining},
+             {reply, normalize_result(Result)}};
+        error ->
+            {Data, {reply, normalize_result(Result)}}
     end.
+
+%% @private 成功结果：写缓存；tools/list 的 inputSchema 记下来供 Mcp-Param-*。
+remember_result(#{cache := bypass}, _Result, Data) ->
+    Data;
+remember_result(#{method := Method, params := Params}, {ok, Result}, Data)
+  when is_map(Result) ->
+    cache_store(Method, Params, Result, Data),
+    case Method of
+        ?MCP_METHOD_TOOLS_LIST -> remember_tool_schemas(Result, Data);
+        _ -> Data
+    end;
+remember_result(_Context, _Result, Data) ->
+    Data.
+
+remember_tool_schemas(#{<<"tools">> := Tools}, #data{tool_schemas = Known} = Data)
+  when is_list(Tools) ->
+    Schemas = lists:foldl(
+        fun(#{<<"name">> := Name, <<"inputSchema">> := Schema}, Acc)
+              when is_binary(Name), is_map(Schema) ->
+                Acc#{Name => Schema};
+           (_, Acc) ->
+                Acc
+        end, Known, Tools),
+    Data#data{tool_schemas = Schemas};
+remember_tool_schemas(_Result, Data) ->
+    Data.
 
 %% @private Client APIs return domain results, not the modern wire envelope.
 normalize_result({ok, Result}) when is_map(Result) ->
@@ -728,15 +1036,12 @@ set_transport_protocol(#data{transport_mod = Mod, transport_state = TState,
 send_initialize_request(#data{client_info = ClientInfo} = Data) ->
     BaseParams = #{
         <<"protocolVersion">> => ?MCP_PROTOCOL_VERSION,
-        <<"capabilities">> => #{
-            <<"roots">> => #{<<"listChanged">> => true},
-            <<"sampling">> => #{}
-        },
+        <<"capabilities">> => legacy_capabilities(Data),
         <<"clientInfo">> => ClientInfo
     },
     case Data#data.modern_protocol of
         true ->
-            send_modern_discovery(ClientInfo, Data);
+            send_modern_discovery(Data);
         false ->
             Params = BaseParams,
             ReqId = make_request_id(Data),
@@ -754,8 +1059,8 @@ send_initialize_request(#data{client_info = ClientInfo} = Data) ->
     end.
 
 %% @private Modern clients discover instead of creating a session.
-send_modern_discovery(ClientInfo, Data) ->
-    Params = #{<<"_meta">> => modern_meta(ClientInfo)},
+send_modern_discovery(Data) ->
+    Params = #{<<"_meta">> => modern_meta(Data)},
     ReqId = make_request_id(Data),
     Message = beamai_mcp_jsonrpc:encode_request(
         ReqId, ?MCP_METHOD_SERVER_DISCOVER, Params),
@@ -769,12 +1074,71 @@ send_modern_discovery(ClientInfo, Data) ->
             Error
     end.
 
-modern_meta(ClientInfo) ->
-    #{
+modern_meta(#data{client_info = ClientInfo} = Data) ->
+    Base = #{
         ?MCP_META_PROTOCOL_VERSION => ?MCP_MODERN_PROTOCOL_VERSION,
         ?MCP_META_CLIENT_INFO => ClientInfo,
-        ?MCP_META_CLIENT_CAPABILITIES => #{}
-    }.
+        ?MCP_META_CLIENT_CAPABILITIES => modern_capabilities(Data)
+    },
+    maps:merge(trace_meta(Data), Base).
+
+%% @private modern 请求声明的 clientCapabilities（-32021 能力闸据此判断）。
+%% 显式配置优先；配了 input_required_handler 时声明它能答的三类请求。
+modern_capabilities(#data{client_capabilities = undefined,
+                          input_required_handler = Handler} = Data) ->
+    Base = case Handler of
+        undefined -> #{};
+        _ -> #{<<"elicitation">> => #{<<"form">> => #{}, <<"url">> => #{}},
+               <<"sampling">> => #{},
+               <<"roots">> => #{}}
+    end,
+    with_extensions(Base, Data);
+modern_capabilities(#data{client_capabilities = Caps} = Data) ->
+    with_extensions(Caps, Data).
+
+%% @private legacy initialize 的 capabilities：缺省沿用历史值。
+legacy_capabilities(#data{client_capabilities = undefined} = Data) ->
+    with_extensions(#{<<"roots">> => #{<<"listChanged">> => true},
+                      <<"sampling">> => #{}}, Data);
+legacy_capabilities(#data{client_capabilities = Caps} = Data) ->
+    with_extensions(Caps, Data).
+
+with_extensions(Caps, #data{extensions = Ext}) when map_size(Ext) =:= 0 ->
+    Caps;
+with_extensions(Caps, #data{extensions = Ext}) ->
+    Existing = case maps:get(<<"extensions">>, Caps, #{}) of
+        M when is_map(M) -> M;
+        _ -> #{}
+    end,
+    Caps#{<<"extensions">> => maps:merge(Existing, Ext)}.
+
+%% @private W3C Trace Context（SEP-414）：只放行三个标准键，值转 binary。
+trace_meta(#data{trace_context = undefined}) ->
+    #{};
+trace_meta(#data{trace_context = TC}) ->
+    Map = case TC of
+        F when is_function(F, 0) ->
+            try F() catch _:_ -> #{} end;
+        M -> M
+    end,
+    case is_map(Map) of
+        true ->
+            lists:foldl(fun(Key, Acc) ->
+                AtomKey = binary_to_atom(Key, utf8),
+                case maps:get(Key, Map, maps:get(AtomKey, Map, undefined)) of
+                    undefined -> Acc;
+                    Value -> Acc#{Key => to_binary(Value)}
+                end
+            end, #{}, ?MCP_TRACE_META_KEYS);
+        false ->
+            #{}
+    end.
+
+to_binary(V) when is_binary(V) -> V;
+to_binary(V) when is_list(V) -> unicode:characters_to_binary(V);
+to_binary(V) when is_atom(V) -> atom_to_binary(V, utf8);
+to_binary(V) when is_integer(V) -> integer_to_binary(V);
+to_binary(V) -> unicode:characters_to_binary(io_lib:format("~p", [V])).
 
 %% @private 处理 initialize 响应
 handle_initialize_response(#{<<"result">> := Result}, Data) ->
@@ -817,16 +1181,20 @@ send_initialized_notification(#data{transport_mod = Mod, transport_state = TStat
 send_request(Method, Params, From, Data) ->
     FinalParams = case Data#data.modern_protocol of
         true ->
-            Params#{<<"_meta">> => modern_meta(Data#data.client_info)};
+            Params#{<<"_meta">> => modern_meta(Data)};
         false ->
-            Params
+            case trace_meta(Data) of
+                Trace when map_size(Trace) =:= 0 -> Params;
+                Trace -> Params#{<<"_meta">> => Trace}
+            end
     end,
     ReqId = make_request_id(Data),
     Message = case maps:size(FinalParams) =:= 0 of
         true -> beamai_mcp_jsonrpc:encode_request(ReqId, Method);
         false -> beamai_mcp_jsonrpc:encode_request(ReqId, Method, FinalParams)
     end,
-    case send_message(Message, Data) of
+    Headers = param_headers(Method, Params, Data),
+    case send_message(Message, Headers, Data) of
         {ok, NewData} ->
             {ok, NewData#data{
                 pending_requests = maps:put(ReqId, {From, make_ref()},
@@ -838,13 +1206,126 @@ send_request(Method, Params, From, Data) ->
     end.
 
 %% @private 发送消息
-send_message(Message, #data{transport_mod = Mod, transport_state = TState} = Data) ->
-    case Mod:send(Message, TState) of
+send_message(Message, Data) ->
+    send_message(Message, [], Data).
+
+%% @private 带每请求额外头发送（只有实现了可选回调 send_with_headers/3 的
+%% 传输才用得上；其余传输忽略额外头）。
+send_message(Message, Headers, #data{transport_mod = Mod,
+                                     transport_state = TState} = Data) ->
+    Result = case Headers =/= [] andalso
+                  erlang:function_exported(Mod, send_with_headers, 3) of
+        true -> Mod:send_with_headers(Message, Headers, TState);
+        false -> Mod:send(Message, TState)
+    end,
+    case Result of
         {ok, NewTState} ->
             {ok, Data#data{transport_state = NewTState}};
         Error ->
             Error
     end.
+
+%% @private SEP-2243：modern tools/call 按已知 inputSchema 的 x-mcp-header
+%% 声明组 Mcp-Param-* 头；schema 未知或不合规 ⇒ 不带（服务端自会报错）。
+param_headers(?MCP_METHOD_TOOLS_CALL, #{<<"name">> := Name} = Params,
+              #data{modern_protocol = true, tool_schemas = Schemas}) ->
+    case maps:get(Name, Schemas, undefined) of
+        undefined -> [];
+        Schema ->
+            Args = case maps:get(<<"arguments">>, Params, #{}) of
+                A when is_map(A) -> A;
+                _ -> #{}
+            end,
+            case beamai_mcp_param_headers:build_headers(Schema, Args) of
+                {ok, Headers} -> Headers;
+                {error, _} -> []
+            end
+    end;
+param_headers(_Method, _Params, _Data) ->
+    [].
+
+%%====================================================================
+%% 内部函数 - 结果缓存
+%%====================================================================
+
+%% @private 规范允许缓存的读操作（加 Skills 扩展的三个）；tools/call、
+%% prompts/get 等不缓存。
+cacheable_method(?MCP_METHOD_TOOLS_LIST) -> true;
+cacheable_method(?MCP_METHOD_RESOURCES_LIST) -> true;
+cacheable_method(?MCP_METHOD_RESOURCES_TEMPLATES_LIST) -> true;
+cacheable_method(?MCP_METHOD_RESOURCES_READ) -> true;
+cacheable_method(?MCP_METHOD_PROMPTS_LIST) -> true;
+cacheable_method(?MCP_METHOD_SKILLS_LIST) -> true;
+cacheable_method(?MCP_METHOD_SKILLS_GET) -> true;
+cacheable_method(?MCP_METHOD_RESOURCES_DIRECTORY_READ) -> true;
+cacheable_method(_) -> false.
+
+cache_lookup(_Method, _Params, #data{cache = undefined}) ->
+    miss;
+cache_lookup(Method, Params, #data{cache = Tab}) ->
+    case cacheable_method(Method) of
+        false -> miss;
+        true ->
+            Key = {Method, Params},
+            Now = erlang:monotonic_time(millisecond),
+            case ets:lookup(Tab, Key) of
+                [{Key, Result, ExpiresAt}] when ExpiresAt > Now ->
+                    {hit, Result};
+                [_] ->
+                    ets:delete(Tab, Key),
+                    miss;
+                [] ->
+                    miss
+            end
+    end.
+
+%% @private 只在服务端给了 ttlMs > 0 与合法 cacheScope 时写入；超上限先扔
+%% 过期的，再按到期时间从早到晚扔。
+cache_store(_Method, _Params, _Result, #data{cache = undefined}) ->
+    ok;
+cache_store(Method, Params, Result, #data{cache = Tab, cache_max_entries = Max}) ->
+    case cacheable_method(Method) andalso cache_ttl(Result) of
+        Ttl when is_integer(Ttl) ->
+            Now = erlang:monotonic_time(millisecond),
+            true = ets:insert(Tab, {{Method, Params}, Result, Now + Ttl}),
+            trim_cache(Tab, Max, Now);
+        _ ->
+            ok
+    end.
+
+cache_ttl(#{<<"ttlMs">> := Ttl, <<"cacheScope">> := Scope})
+  when is_integer(Ttl), Ttl > 0,
+       (Scope =:= <<"public">> orelse Scope =:= <<"private">>) ->
+    Ttl;
+cache_ttl(_) ->
+    false.
+
+trim_cache(Tab, Max, Now) ->
+    case ets:info(Tab, size) > Max of
+        false -> ok;
+        true ->
+            _ = ets:select_delete(Tab, [{{'_', '_', '$1'},
+                                         [{'=<', '$1', Now}], [true]}]),
+            Size = ets:info(Tab, size),
+            case Size > Max of
+                false -> ok;
+                true ->
+                    ByExpiry = lists:keysort(3, ets:tab2list(Tab)),
+                    Drop = lists:sublist(ByExpiry, Size - Max),
+                    lists:foreach(fun({Key, _, _}) -> ets:delete(Tab, Key) end,
+                                  Drop)
+            end
+    end.
+
+cache_clear(#data{cache = undefined}) -> ok;
+cache_clear(#data{cache = Tab}) -> true = ets:delete_all_objects(Tab), ok.
+
+%% @private 某个方法的全部缓存页失效。
+cache_invalidate_method(_Method, #data{cache = undefined}) ->
+    ok;
+cache_invalidate_method(Method, #data{cache = Tab}) ->
+    _ = ets:select_delete(Tab, [{{{Method, '_'}, '_', '_'}, [], [true]}]),
+    ok.
 
 %% @private 生成请求 ID
 make_request_id(#data{request_id = Id}) ->
@@ -878,18 +1359,24 @@ process_decoded_message(_, Data) ->
     {keep_state, Data}.
 
 %% @private 处理通知
-handle_notification(?MCP_NOTIFY_TOOLS_CHANGED, _Params, _Data) ->
-    %% TODO: 通知工具列表已变更
+handle_notification(?MCP_NOTIFY_TOOLS_CHANGED, _Params, Data) ->
+    %% 列表变了：缓存的分页全部失效
+    cache_invalidate_method(?MCP_METHOD_TOOLS_LIST, Data);
+handle_notification(?MCP_NOTIFY_RESOURCES_CHANGED, _Params, Data) ->
+    %% skill 文件也是资源：清单与目录跟着失效
+    lists:foreach(fun(M) -> cache_invalidate_method(M, Data) end,
+                  [?MCP_METHOD_RESOURCES_LIST,
+                   ?MCP_METHOD_RESOURCES_TEMPLATES_LIST,
+                   ?MCP_METHOD_SKILLS_LIST,
+                   ?MCP_METHOD_SKILLS_GET,
+                   ?MCP_METHOD_RESOURCES_DIRECTORY_READ]);
+handle_notification(?MCP_NOTIFY_RESOURCES_UPDATED, #{<<"uri">> := Uri},
+                    #data{cache = Tab}) when Tab =/= undefined ->
+    %% 只移除该 URI 的 read 缓存
+    ets:delete(Tab, {?MCP_METHOD_RESOURCES_READ, #{<<"uri">> => Uri}}),
     ok;
-handle_notification(?MCP_NOTIFY_RESOURCES_CHANGED, _Params, _Data) ->
-    %% TODO: 通知资源列表已变更
-    ok;
-handle_notification(?MCP_NOTIFY_RESOURCES_UPDATED, _Params, _Data) ->
-    %% TODO: 通知资源已更新
-    ok;
-handle_notification(?MCP_NOTIFY_PROMPTS_CHANGED, _Params, _Data) ->
-    %% TODO: 通知提示列表已变更
-    ok;
+handle_notification(?MCP_NOTIFY_PROMPTS_CHANGED, _Params, Data) ->
+    cache_invalidate_method(?MCP_METHOD_PROMPTS_LIST, Data);
 handle_notification(_Method, _Params, _Data) ->
     ok.
 
@@ -900,3 +1387,146 @@ extract_result(#{<<"error">> := Error}) ->
     {error, Error};
 extract_result(_) ->
     {error, invalid_response}.
+
+%%====================================================================
+%% 内部函数 - Skills 扩展
+%%====================================================================
+
+%% 翻页上限：nextCursor 由对面给，server 有 bug 就是无限循环。撞上了记 warning。
+-define(SKILLS_MAX_PAGES, 100).
+
+%% @private 双方都声明了扩展才发 skills/*（不声明服务端会回 -32021）。
+ensure_skills(Pid) ->
+    case skills_extension(Pid) of
+        {ok, Settings} ->
+            case get_client_capabilities(Pid) of
+                {ok, Caps} ->
+                    Declared = case maps:get(<<"extensions">>, Caps, #{}) of
+                        E when is_map(E) -> maps:is_key(?MCP_EXTENSION_SKILLS, E);
+                        _ -> false
+                    end,
+                    case Declared of
+                        true -> {ok, Settings};
+                        false -> {error, {extension_not_declared, client,
+                                          ?MCP_EXTENSION_SKILLS}}
+                    end;
+                {error, _} = Error ->
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+paginate(Pid, Method, Params, Key) ->
+    paginate(Pid, Method, Params, Key, undefined, [], 0).
+
+paginate(Pid, Method, Params, Key, Cursor, Acc, Page) ->
+    PageParams = case Cursor of
+        undefined -> Params;
+        _ -> Params#{<<"cursor">> => Cursor}
+    end,
+    case request(Pid, Method, PageParams) of
+        {ok, Result} ->
+            Items = case maps:get(Key, Result, []) of
+                L when is_list(L) -> L;
+                _ -> []
+            end,
+            All = Acc ++ Items,
+            case maps:get(<<"nextCursor">>, Result, undefined) of
+                Next when is_binary(Next), Page + 1 < ?SKILLS_MAX_PAGES ->
+                    paginate(Pid, Method, Params, Key, Next, All, Page + 1);
+                Next when is_binary(Next) ->
+                    logger:warning("MCP ~ts: more than ~p pages, stopped paging",
+                                   [Method, ?SKILLS_MAX_PAGES]),
+                    {ok, All};
+                _ ->
+                    {ok, All}
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+valid_listed_entry(Entry) ->
+    case beamai_mcp_skills:validate_entry(Entry) of
+        {ok, Valid} ->
+            {true, Valid};
+        {error, {skill_verification_failed, _, Detail}} ->
+            logger:warning("MCP dropping malformed skill entry ~p: ~p",
+                           [maps:get(uri, Detail, undefined), Detail]),
+            false
+    end.
+
+%% @private 清单外的文件：先在本地拒掉，不为它发请求。
+listed_file(Entry, Uri) ->
+    case beamai_mcp_skills:is_dynamic(Entry) of
+        true ->
+            %% dynamic 不核对字节，只看是否在 skill 目录之内
+            beamai_mcp_skills:verify_file(Entry, Uri, <<>>);
+        false ->
+            Listed = [R || #{<<"uri">> := U} = R <- maps:get(<<"resources">>, Entry, []),
+                           U =:= Uri],
+            case Listed of
+                [] -> {error, {skill_verification_failed, unlisted_file, #{uri => Uri}}};
+                _ -> ok
+            end
+    end.
+
+fetch_skill_file(Pid, Entry, Uri) ->
+    Reply = gen_statem:call(Pid, {request_uncached, ?MCP_METHOD_RESOURCES_READ,
+                                  #{<<"uri">> => Uri}}, ?MCP_DEFAULT_TIMEOUT),
+    case Reply of
+        {ok, #{<<"contents">> := Contents}} when is_list(Contents) ->
+            Content = case [C || #{<<"uri">> := U} = C <- Contents, U =:= Uri] of
+                [Match | _] -> Match;
+                [] when Contents =/= [] -> hd(Contents);
+                [] -> #{<<"uri">> => Uri}
+            end,
+            case beamai_mcp_skills:content_bytes(Content) of
+                {ok, Bytes} ->
+                    case beamai_mcp_skills:verify_file(Entry, Uri, Bytes) of
+                        ok -> {ok, skill_file_result(Uri, Bytes, Content)};
+                        {error, _} = Error -> Error
+                    end;
+                {error, _} = Error ->
+                    Error
+            end;
+        {ok, _Other} ->
+            {error, {skill_verification_failed, no_content, #{uri => Uri}}};
+        {error, _} = Error ->
+            Error
+    end.
+
+skill_file_result(Uri, Bytes, Content) ->
+    Base = #{uri => Uri, bytes => Bytes,
+             mime_type => maps:get(<<"mimeType">>, Content, undefined)},
+    case Content of
+        #{<<"text">> := Text} when is_binary(Text) -> Base#{text => Text};
+        _ -> Base
+    end.
+
+load_valid_skill(Pid, Entry, Opts) ->
+    Uri = maps:get(<<"uri">>, Entry),
+    Dynamic = beamai_mcp_skills:is_dynamic(Entry),
+    AllowDynamic = maps:get(allow_dynamic, Opts, false) =:= true,
+    if
+        Dynamic andalso not AllowDynamic ->
+            {error, {skill_verification_failed, dynamic_not_allowed, #{uri => Uri}}};
+        true ->
+            case beamai_mcp_skills:check_limits(Entry, Opts) of
+                ok ->
+                    case read_skill_file(Pid, Entry, Uri) of
+                        {ok, #{bytes := Md}} ->
+                            case beamai_mcp_skills:verify_frontmatter(Entry, Md, Opts) of
+                                {ok, Fm} ->
+                                    {ok, #{entry => Entry, uri => Uri,
+                                           skill_md => Md, frontmatter => Fm}};
+                                {error, _} = Error ->
+                                    Error
+                            end;
+                        {error, _} = Error ->
+                            Error
+                    end;
+                {error, _} = Error ->
+                    Error
+            end
+    end.

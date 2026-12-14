@@ -30,7 +30,8 @@
     recv/2,
     close/1,
     is_connected/1,
-    set_protocol_version/2
+    set_protocol_version/2,
+    send_with_headers/3
 ]).
 
 %% 额外 API
@@ -168,6 +169,17 @@ send(Message, #http_gun_state{worker = Worker, path = Path,
             {error, {worker_down, Reason}}
     after Timeout ->
         {error, send_timeout}
+    end.
+
+%% @doc 带每请求额外头发送（如 Mcp-Param-*）；额外头只用于这一条请求。
+%%
+%% 头名统一转小写（HTTP/2 要求小写头名）。
+-spec send_with_headers(binary(), [{binary(), binary()}], state()) -> {ok, state()} | {error, term()}.
+send_with_headers(Message, Extra, #http_gun_state{headers = Base} = State) ->
+    Lower = [{string:lowercase(K), V} || {K, V} <- Extra],
+    case send(Message, State#http_gun_state{headers = Base ++ Lower}) of
+        {ok, Sent} -> {ok, Sent#http_gun_state{headers = Base}};
+        Error -> Error
     end.
 
 %% @doc 接收响应
@@ -531,8 +543,19 @@ handle_gun_event({gun_response, _Worker, _StreamRef, nofin, Status, _Headers}, S
 handle_gun_event({gun_data, _Worker, _StreamRef, fin, Data}, State) ->
     case State#http_gun_state.error_response of
         {Status, Buffer} ->
-            _ = cancel_request(State),
-            {error, {http_error, Status, <<Buffer/binary, Data/binary>>}};
+            Body = <<Buffer/binary, Data/binary>>,
+            case Status >= 400 andalso Status < 500 andalso
+                 is_jsonrpc_error_response(Body) of
+                true ->
+                    %% 2026-07-28 的协议错误（-32020 / -32022 等）随 400 回来，
+                    %% 但 body 是这条请求的 JSON-RPC 错误：交给调用方，不当成
+                    %% 传输故障（否则一次参数错就把整个客户端断开）。
+                    {ok, Body, clear_request(State#http_gun_state{
+                                                 error_response = undefined})};
+                false ->
+                    _ = cancel_request(State),
+                    {error, {http_error, Status, Body}}
+            end;
         undefined ->
             append_data(Data, clear_request(State))
     end;
@@ -559,10 +582,26 @@ handle_gun_event({gun_error, _Worker, _StreamRef, Reason}, State) ->
 handle_gun_event({gun_error, _Worker, Reason}, State) ->
     clear_request(State),
     {error, {gun_error, Reason}};
+handle_gun_event({gun_down, _Worker, _Protocol, Reason, _KilledStreams}, State) ->
+    %% gun 2.x 的连接断开事件是 5 元组；对端关闭监听时会落到这里
+    clear_request(State),
+    {error, {connection_closed, Reason}};
 handle_gun_event({gun_down, _Worker, _StreamRef, Reason}, State) ->
     clear_request(State),
     {error, {connection_closed, Reason}}.
 
+
+%% @private 4xx body 是否为带 id 的 JSON-RPC 错误响应。
+is_jsonrpc_error_response(Body) ->
+    try json:decode(Body) of
+        #{<<"jsonrpc">> := <<"2.0">>, <<"id">> := Id, <<"error">> := Error}
+          when Id =/= null, is_map(Error) ->
+            true;
+        _ ->
+            false
+    catch
+        _:_ -> false
+    end.
 
 append_data(Data, #http_gun_state{buffer = Buffer, max_body = MaxBody} = State) ->
     NewBuffer = <<Buffer/binary, Data/binary>>,

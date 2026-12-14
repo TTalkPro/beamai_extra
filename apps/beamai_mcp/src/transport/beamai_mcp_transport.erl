@@ -73,7 +73,16 @@
 -callback set_protocol_version(Version :: binary(), State :: term()) ->
     NewState :: term().
 
--optional_callbacks([is_connected/1, set_protocol_version/2]).
+%% Optional callback: send with extra per-request headers (HTTP transports;
+%% the client uses it for SEP-2243 Mcp-Param-* headers). Transports without
+%% it are sent the message through send/2 and the headers are dropped.
+-callback send_with_headers(Message :: binary(),
+                            Headers :: [{binary(), binary()}],
+                            State :: term()) ->
+    {ok, NewState :: term()} | {error, Reason :: term()}.
+
+-optional_callbacks([is_connected/1, set_protocol_version/2,
+                     send_with_headers/3]).
 
 %%====================================================================
 %% API 导出

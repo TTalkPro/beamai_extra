@@ -36,9 +36,12 @@
 
 %% Modern subscriptions/listen Cowboy loop state. Kept here for adapter test
 %% hooks and other Cowboy-compatible transports that preserve cleanup order.
+%% legacy 的 GET 推送流复用同一个状态（registry 里按 legacy 登记）；
+%% heartbeat_ms 是 SSE 注释心跳间隔（infinity = 不发）。
 -record(modern_subscription_state, {
     registry :: pid(),
-    subscription_id :: binary()
+    subscription_id :: binary(),
+    heartbeat_ms = infinity :: pos_integer() | infinity
 }).
 
 %%====================================================================
@@ -58,6 +61,18 @@
 -define(MCP_METHOD_TASKS_UPDATE, <<"tasks/update">>).
 -define(MCP_METHOD_TASKS_CANCEL, <<"tasks/cancel">>).
 -define(MCP_METHOD_SKILLS_LIST, <<"skills/list">>).
+-define(MCP_METHOD_SKILLS_GET, <<"skills/get">>).
+-define(MCP_METHOD_RESOURCES_DIRECTORY_READ, <<"resources/directory/read">>).
+
+%% Completion（核心特性，能力位 completions）
+-define(MCP_METHOD_COMPLETION_COMPLETE, <<"completion/complete">>).
+
+%% MRTR inputRequests 里允许的三种客户端方法
+-define(MCP_METHOD_ELICITATION_CREATE, <<"elicitation/create">>).
+-define(MCP_METHOD_ROOTS_LIST, <<"roots/list">>).
+
+%% W3C Trace Context（SEP-414）：客户端可放进请求 _meta 的三个标准键
+-define(MCP_TRACE_META_KEYS, [<<"traceparent">>, <<"tracestate">>, <<"baggage">>]).
 
 %% Tools
 -define(MCP_METHOD_TOOLS_LIST, <<"tools/list">>).
@@ -127,12 +142,18 @@
 %%====================================================================
 
 %% Tool 定义
+%% title / annotations / icons / meta 只用于显示（原样直通 wire，见
+%% beamai_mcp_types:with_display/2）；meta 编码为 `_meta'。
 -record(mcp_tool, {
     name :: binary(),
     description :: binary(),
     input_schema :: map(),
     output_schema = undefined :: map() | undefined,
-    handler :: fun((map()) -> {ok, term()} | {error, term()})
+    handler :: fun((map()) -> {ok, term()} | {error, term()}),
+    title = undefined :: binary() | undefined,
+    annotations = undefined :: map() | undefined,
+    icons = undefined :: [map()] | undefined,
+    meta = undefined :: map() | undefined
 }).
 
 %% Resource 定义
@@ -142,7 +163,11 @@
     title = undefined :: binary() | undefined,
     description = undefined :: binary() | undefined,
     mime_type = undefined :: binary() | undefined,
-    handler :: fun(() -> {ok, binary() | map()} | {error, term()})
+    handler :: fun(() -> {ok, binary() | map()} | {error, term()}),
+    annotations = undefined :: map() | undefined,
+    icons = undefined :: [map()] | undefined,
+    size = undefined :: non_neg_integer() | undefined,
+    meta = undefined :: map() | undefined
 }).
 
 %% Resource Template 定义
@@ -151,7 +176,10 @@
     name :: binary(),
     title = undefined :: binary() | undefined,
     description = undefined :: binary() | undefined,
-    mime_type = undefined :: binary() | undefined
+    mime_type = undefined :: binary() | undefined,
+    annotations = undefined :: map() | undefined,
+    icons = undefined :: [map()] | undefined,
+    meta = undefined :: map() | undefined
 }).
 
 %% Prompt 参数定义（必须在 mcp_prompt 之前定义）
@@ -167,7 +195,9 @@
     title = undefined :: binary() | undefined,
     description = undefined :: binary() | undefined,
     arguments = [] :: [#mcp_prompt_arg{}],
-    handler :: fun((map()) -> {ok, [map()]} | {error, term()})
+    handler :: fun((map()) -> {ok, [map()]} | {error, term()}),
+    icons = undefined :: [map()] | undefined,
+    meta = undefined :: map() | undefined
 }).
 
 %% Task extension record (process-local durable by the configured backend).
@@ -181,13 +211,25 @@
     result = undefined :: term()
 }).
 
-%% Skills extension catalog entry.
+%% Skills 扩展（SEP-2640）目录里的一个 skill（由 beamai_mcp_skills 规范化）。
+%%
+%% 前五个字段是旧版（只发 SKILL.md）的形状，含义不变：uri = SKILL.md 的 URI，
+%% path = SKILL.md 在磁盘上的路径（内存定义的 skill 为 undefined），
+%% size / sha256 = SKILL.md 的字节数与裸 64 位 hex 摘要。
+%% files 是 skill 的完整文件表（SKILL.md 排第一），每项
+%% #{uri, rel, mime_type, text, digest, size, sha256, source}。
 -record(mcp_skill, {
     name :: binary(),
     uri :: binary(),
-    path :: binary(),
+    path :: binary() | undefined,
     size :: non_neg_integer(),
-    sha256 :: binary()
+    sha256 :: binary(),
+    root = <<>> :: binary(),
+    skill_path = <<>> :: binary(),
+    frontmatter = #{} :: map(),
+    files = [] :: [map()],
+    dynamic = false :: boolean(),
+    meta = undefined :: map() | undefined
 }).
 
 %% 服务器能力
@@ -196,7 +238,8 @@
     resources = false :: boolean() | #{subscribe => boolean(), list_changed => boolean()},
     prompts = false :: boolean() | #{list_changed => boolean()},
     logging = false :: boolean(),
-    extensions = #{} :: #{binary() => map()}
+    extensions = #{} :: #{binary() => map()},
+    completions = false :: boolean() | map()
 }).
 
 %% 客户端能力

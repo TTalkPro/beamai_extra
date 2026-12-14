@@ -63,7 +63,10 @@
 %% 主要转换：
 %% - name 保持不变
 %% - description 保持不变
-%% - input_schema（JSON Schema）→ beamai 参数 DSL
+%% - input_schema（JSON Schema）**原样**作为 beamai tool 的 `input_schema`：
+%%   beamai ≥ 2.3 把它原样发给模型，并在调用前按放行优先（lenient）模式校验
+%%   （见 beamai designs/tool_schema_unify.md）；同时保留有损转换出的 `parameters`，
+%%   供旧版 beamai（不认 input_schema）使用
 %% - handler 需要适配返回格式
 %%
 %% @param McpTool MCP 工具 record
@@ -78,6 +81,7 @@ mcp_tool_to_beamai_tool(#mcp_tool{
     #{
         name => Name,
         description => Description,
+        input_schema => InputSchema,
         parameters => json_schema_to_parameters(InputSchema),
         handler => adapt_handler(Handler)
     }.
@@ -267,7 +271,8 @@ json_schema_to_parameter(Schema) when is_map(Schema) ->
         Item when is_map(Item) -> WithEnum#{items => json_schema_to_parameter(Item)};
         _ -> WithEnum
     end,
-    case maps:get(<<"properties">>, WithItems, undefined) of
+    %% 读原 schema 的 properties（原来误读转换后的 map，嵌套属性一律丢失）
+    case maps:get(<<"properties">>, Schema, undefined) of
         Properties when is_map(Properties) ->
             WithItems#{properties =>
                        maps:map(fun(_, SubSchema) ->

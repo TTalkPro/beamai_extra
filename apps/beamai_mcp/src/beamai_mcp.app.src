@@ -1,6 +1,6 @@
 {application, beamai_mcp, [
     {description, "MCP (Model Context Protocol) Client and Server"},
-    {vsn, "2.9.0"},
+    {vsn, "2.10.0"},
     {registered, [
         beamai_mcp_sup,
         beamai_mcp_client_sup,
@@ -51,7 +51,9 @@
         beamai_mcp_subscriptions,
         beamai_mcp_task_store,
         beamai_mcp_skills,
+        beamai_mcp_frontmatter,
         beamai_mcp_session_registry,
+        beamai_mcp_origin,
         beamai_mcp_handler,
         beamai_mcp_cowboy_handler,
         %% Adapter (MCP 工具 ↔ agent 工具转换)

@@ -71,6 +71,18 @@
     make_client_capabilities/1
 ]).
 
+%% 显示用字段（title / annotations / icons / size / _meta）
+-export([with_display/2]).
+
+%% MRTR inputRequests 构造函数与工具结果直通
+-export([
+    elicitation_request/1,
+    url_elicitation_request/2,
+    sampling_request/1,
+    roots_request/1,
+    call_tool_result/1
+]).
+
 %% 内容构造函数
 -export([
     text_content/1,
@@ -115,6 +127,9 @@
 
 %% MCP 会话类型
 -type mcp_session() :: #mcp_session{}.
+
+%% 可带显示用字段的记录
+-type display_record() :: mcp_tool() | mcp_resource() | mcp_resource_template() | mcp_prompt().
 
 %% 内容类型: text=文本, image=图片, resource=资源引用
 -type content_type() :: text | image | resource.
@@ -263,6 +278,85 @@ make_client_capabilities(Map) ->
         extensions = ensure_extension_map(maps:get(extensions, Map, #{}))
     }.
 
+%% @doc 给 Tool / Resource / ResourceTemplate / Prompt 记录补显示用字段。
+%%
+%% Opts 可含 `title'、`annotations'、`icons'、`size'（仅 Resource）、`meta'
+%% （编码为 `_meta'）。记录类型不支持的键被忽略；值原样直通 wire，不做校验——
+%% 那是定义方的事（与 clj-agent M-09 一致）。
+-spec with_display(display_record(), map()) -> display_record().
+with_display(#mcp_tool{} = T, Opts) ->
+    T#mcp_tool{
+        title = maps:get(title, Opts, T#mcp_tool.title),
+        annotations = maps:get(annotations, Opts, T#mcp_tool.annotations),
+        icons = maps:get(icons, Opts, T#mcp_tool.icons),
+        meta = maps:get(meta, Opts, T#mcp_tool.meta)
+    };
+with_display(#mcp_resource{} = R, Opts) ->
+    R#mcp_resource{
+        title = maps:get(title, Opts, R#mcp_resource.title),
+        annotations = maps:get(annotations, Opts, R#mcp_resource.annotations),
+        icons = maps:get(icons, Opts, R#mcp_resource.icons),
+        size = maps:get(size, Opts, R#mcp_resource.size),
+        meta = maps:get(meta, Opts, R#mcp_resource.meta)
+    };
+with_display(#mcp_resource_template{} = R, Opts) ->
+    R#mcp_resource_template{
+        title = maps:get(title, Opts, R#mcp_resource_template.title),
+        annotations = maps:get(annotations, Opts,
+                               R#mcp_resource_template.annotations),
+        icons = maps:get(icons, Opts, R#mcp_resource_template.icons),
+        meta = maps:get(meta, Opts, R#mcp_resource_template.meta)
+    };
+with_display(#mcp_prompt{} = P, Opts) ->
+    P#mcp_prompt{
+        title = maps:get(title, Opts, P#mcp_prompt.title),
+        icons = maps:get(icons, Opts, P#mcp_prompt.icons),
+        meta = maps:get(meta, Opts, P#mcp_prompt.meta)
+    }.
+
+%%====================================================================
+%% MRTR inputRequests 构造函数
+%%
+%% handler 返回 `{input_required, #{Id => Request}, State}' 时，Request 用下面
+%% 几个函数组：服务端据此做 -32021 能力闸（客户端没在本请求的
+%% clientCapabilities 里声明对应能力 ⇒ 不发 input_required）。
+%%====================================================================
+
+%% @doc form 模式的 elicitation 请求（`elicitation/create'）。
+-spec elicitation_request(map()) -> map().
+elicitation_request(Params) when is_map(Params) ->
+    #{<<"method">> => ?MCP_METHOD_ELICITATION_CREATE, <<"params">> => Params}.
+
+%% @doc URL 模式的 elicitation：把用户引到一个地址做带外交互（登录、授权、填密钥）。
+%%
+%% 规范：密钥与凭据 MUST 走 URL 模式。`accept' 只表示用户同意前往，结果由
+%% server 在重试时自己核对。Message 可为 `undefined'。
+-spec url_elicitation_request(binary(), binary() | undefined) -> map().
+url_elicitation_request(Url, Message) when is_binary(Url), byte_size(Url) > 0 ->
+    Params0 = #{<<"mode">> => <<"url">>, <<"url">> => Url},
+    Params = case Message of
+        undefined -> Params0;
+        _ when is_binary(Message) -> Params0#{<<"message">> => Message}
+    end,
+    elicitation_request(Params).
+
+%% @doc sampling 请求（`sampling/createMessage'）。
+-spec sampling_request(map()) -> map().
+sampling_request(Params) when is_map(Params) ->
+    #{<<"method">> => ?MCP_METHOD_SAMPLING_CREATE_MESSAGE, <<"params">> => Params}.
+
+%% @doc roots 请求（`roots/list'）。
+-spec roots_request(map()) -> map().
+roots_request(Params) when is_map(Params) ->
+    #{<<"method">> => ?MCP_METHOD_ROOTS_LIST, <<"params">> => Params}.
+
+%% @doc 工具 handler 自己组好的 CallToolResult：服务端原样回给客户端
+%% （`structuredContent'、`isError'、多块 content、`_meta' 都保留），不再经
+%% 「binary ⇒ text、map ⇒ 一块 content」的缺省包装。
+-spec call_tool_result(map()) -> {call_tool_result, map()}.
+call_tool_result(Result) when is_map(Result) ->
+    {call_tool_result, Result}.
+
 %%====================================================================
 %% 内容构造函数
 %%
@@ -322,23 +416,31 @@ resource_content(Uri, MimeType) ->
 %% @doc 工具记录转为 map
 %%
 %% 转换后的 map 可直接用于 JSON 编码。
+%% 显示用字段（title / annotations / icons / _meta）原样直通；显示名的取用顺序
+%% 由客户端决定（title → annotations.title → name），这里不校验 icon 的 scheme / MIME。
 -spec tool_to_map(mcp_tool()) -> map().
 tool_to_map(#mcp_tool{name = Name, description = Desc, input_schema = Schema,
-                       output_schema = OutputSchema}) ->
+                       output_schema = OutputSchema, title = Title,
+                       annotations = Annotations, icons = Icons, meta = Meta}) ->
     Base = #{
         <<"name">> => Name,
         <<"description">> => Desc,
         <<"inputSchema">> => Schema
     },
-    case OutputSchema of
-        undefined -> Base;
-        _ -> Base#{<<"outputSchema">> => OutputSchema}
-    end.
+    add_optional_fields(Base, [
+        {<<"outputSchema">>, OutputSchema},
+        {<<"title">>, Title},
+        {<<"annotations">>, Annotations},
+        {<<"icons">>, non_empty(Icons)},
+        {<<"_meta">>, Meta}
+    ]).
 
 %% @doc 资源记录转为 map
 -spec resource_to_map(mcp_resource()) -> map().
 resource_to_map(#mcp_resource{uri = Uri, name = Name, title = Title,
-                              description = Desc, mime_type = MimeType}) ->
+                              description = Desc, mime_type = MimeType,
+                              annotations = Annotations, icons = Icons,
+                              size = Size, meta = Meta}) ->
     Base = #{
         <<"uri">> => Uri,
         <<"name">> => Name
@@ -346,14 +448,20 @@ resource_to_map(#mcp_resource{uri = Uri, name = Name, title = Title,
     add_optional_fields(Base, [
         {<<"title">>, Title},
         {<<"description">>, Desc},
-        {<<"mimeType">>, MimeType}
+        {<<"mimeType">>, MimeType},
+        {<<"annotations">>, Annotations},
+        {<<"size">>, Size},
+        {<<"icons">>, non_empty(Icons)},
+        {<<"_meta">>, Meta}
     ]).
 
 %% @doc 资源模板记录转为 map
 -spec resource_template_to_map(mcp_resource_template()) -> map().
 resource_template_to_map(#mcp_resource_template{uri_template = UriTemplate,
                                                  name = Name, title = Title,
-                                                 description = Desc, mime_type = MimeType}) ->
+                                                 description = Desc, mime_type = MimeType,
+                                                 annotations = Annotations,
+                                                 icons = Icons, meta = Meta}) ->
     Base = #{
         <<"uriTemplate">> => UriTemplate,
         <<"name">> => Name
@@ -361,19 +469,24 @@ resource_template_to_map(#mcp_resource_template{uri_template = UriTemplate,
     add_optional_fields(Base, [
         {<<"title">>, Title},
         {<<"description">>, Desc},
-        {<<"mimeType">>, MimeType}
+        {<<"mimeType">>, MimeType},
+        {<<"annotations">>, Annotations},
+        {<<"icons">>, non_empty(Icons)},
+        {<<"_meta">>, Meta}
     ]).
 
 %% @doc 提示记录转为 map
 -spec prompt_to_map(mcp_prompt()) -> map().
 prompt_to_map(#mcp_prompt{name = Name, title = Title, description = Desc,
-                          arguments = Args}) ->
+                          arguments = Args, icons = Icons, meta = Meta}) ->
     Base = #{
         <<"name">> => Name
     },
     WithOptional = add_optional_fields(Base, [
         {<<"title">>, Title},
-        {<<"description">>, Desc}
+        {<<"description">>, Desc},
+        {<<"icons">>, non_empty(Icons)},
+        {<<"_meta">>, Meta}
     ]),
     case Args of
         [] -> WithOptional;
@@ -393,13 +506,15 @@ prompt_arg_to_map(#mcp_prompt_arg{name = Name, description = Desc, required = Re
 -spec server_capabilities_to_map(mcp_server_capabilities()) -> map().
 server_capabilities_to_map(#mcp_server_capabilities{tools = Tools, resources = Resources,
                                                       prompts = Prompts, logging = Logging,
-                                                      extensions = Extensions}) ->
+                                                      extensions = Extensions,
+                                                      completions = Completions}) ->
     Caps = #{},
     Caps1 = add_capability(Caps, <<"tools">>, Tools),
     Caps2 = add_capability(Caps1, <<"resources">>, Resources),
     Caps3 = add_capability(Caps2, <<"prompts">>, Prompts),
     Caps4 = add_capability(Caps3, <<"logging">>, Logging),
-    add_capability(Caps4, <<"extensions">>, Extensions).
+    Caps5 = add_capability(Caps4, <<"completions">>, Completions),
+    add_capability(Caps5, <<"extensions">>, Extensions).
 
 %% @doc 客户端能力转为 map
 -spec client_capabilities_to_map(mcp_client_capabilities()) -> map().
@@ -417,6 +532,10 @@ client_capabilities_to_map(#mcp_client_capabilities{roots = Roots, sampling = Sa
 %%
 %% 辅助函数用于简化转换逻辑，处理可选字段和能力配置。
 %%====================================================================
+
+%% @private 空的 icons 列表等同于没给（不发空数组）。
+non_empty([]) -> undefined;
+non_empty(Value) -> Value.
 
 %% @private 添加可选字段到 map
 %%
@@ -446,7 +565,18 @@ add_capability(Map, <<"extensions">>, Extensions) when is_map(Extensions) ->
 add_capability(Map, Key, true) ->
     Map#{Key => #{}};
 add_capability(Map, Key, SubCaps) when is_map(SubCaps) ->
-    Map#{Key => SubCaps}.
+    Map#{Key => capability_keys_to_wire(SubCaps)}.
+
+%% @private 子能力的 atom 键转 wire 名：`list_changed' → `listChanged'。
+%% binary 键原样保留（调用方已经写成 wire 名）；`false' 值的子能力不发。
+capability_keys_to_wire(SubCaps) ->
+    maps:fold(fun(_K, false, Acc) -> Acc;
+                 (K, V, Acc) -> Acc#{capability_key(K) => V}
+              end, #{}, SubCaps).
+
+capability_key(list_changed) -> <<"listChanged">>;
+capability_key(K) when is_atom(K) -> atom_to_binary(K, utf8);
+capability_key(K) -> K.
 
 %%====================================================================
 %% 会话工具
