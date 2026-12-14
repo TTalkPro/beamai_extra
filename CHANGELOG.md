@@ -1,5 +1,54 @@
 # Changelog
 
+## [2.10.0] - 2026-12-14
+
+借鉴 clj-agent 0.7～1.0，设计见 [designs/clj_agent_borrow.md](designs/clj_agent_borrow.md)，
+清单见 [tasks/clj_agent_borrow.md](tasks/clj_agent_borrow.md)。上游依赖升到 beamai v3.0.0（工具参数 schema 统一，参数校验缺省开）。
+
+### Added
+
+- 新应用 `beamai_policy`：`beamai_policy_compaction`（摘要式压缩，缺省不改写记忆）、`beamai_policy_tool_output`
+  （超长工具输出截断 + 全文另存 + `read_tool_output`）、`beamai_policy_admission`（并发准入 + 限流头快照）、
+  `beamai_policy_approval`（规则 / 会话缓存 / 超时 / 拒绝熔断）、`beamai_policy_tool_guard`（两本账）、
+  `beamai_policy_dead_loop`、可插拔 KV `beamai_policy_kv`。
+- `beamai_mcp`：广播 hub（legacy 会话也收 list_changed / updated）、推送流心跳 `heartbeat_ms` 与优雅收尾、
+  legacy GET 推送流、自动 `listChanged`（`push`）、`beamai_mcp_origin` + `origin_allowed`、`{call_tool_result, Map}`、
+  `on_tool_error`、client `client_capabilities` / `extensions` / `trace_context`、-32021 能力闸、扩展方法 `methods`
+  + `method_error/2,3` + client `request/3,4`、`completion/complete`、elicitation / sampling / roots 构造器、
+  显示字段（`with_display/2`）、client 响应缓存（`response_cache`、`cache_max_entries`）、`Mcp-Param-*` 镜像、
+  registry server 池冷却（`register_server/2,3`、`call_server_tool/3,4`、`server_status/1` 等）。
+- `beamai_mcp` Skills 扩展（SEP-2640）补全：server 选项 `skills`（定义 list 或零参函数）/ `skills_options`，与 `skills_dir`
+  并用（没有 `skills.json` 时自动发现含 `SKILL.md` 的子目录，附属文件一并发）；自动声明扩展（`directoryRead`）与
+  `resources`；新方法 `skills/get`、`resources/directory/read`，skill 文件进 `resources/list`；SEP-2640 清单项
+  `{uri, frontmatter, resources}`；legacy 会话按 initialize 的声明也能用。新模块 `beamai_mcp_frontmatter`（YAML 子集）；
+  `beamai_mcp_skills` 新增规范化 / 结果 / 宿主侧校验函数。client 新增 `skills_extension/1`、`list_skills/1`、`get_skill/2`、
+  `read_skill_file/3`、`load_skill/2,3`、`read_resource_directory/2`、`get_client_capabilities/1`：核对 digest / size、
+  frontmatter 逐字段相等、清单外文件本地拒、上限 512 文件 / 16 MiB、`dynamic` 需显式同意。
+- `beamai_a2a`：`beamai_a2a_pause` 与 `default_executor/2`（`pause_store` / `decision` / `pause_text`），审批挂起按
+  task 存取、跨进程续跑（approval / confirmation / env_retry）。
+
+### Changed
+
+- 本仓库各应用版本号与 relx release 版本统一升到 `2.10.0`（新增应用 `beamai_policy`）。
+- 上游 BeamAI 依赖升级到 `v3.0.0` tag（commit `9bbb3d03355844e840384606f426d91170b8521f`），`beamai_core` /
+  `beamai_llm` / `beamai_agent` 同步；`rebar.lock`、`scripts/check_dependency_lock.escript` 与依赖文档随之更新。
+  v3.0.0 起工具参数校验缺省开（handler 收到强转后的值，缺参 / 类型错时不调用 handler、错误回模型自纠）。
+- `beamai_policy_compaction:default_overflow/1` 先认 beamai 3.0 的 `context_overflow` 错误类型。
+- MCP 工具转成 beamai 工具时原样带 `input_schema`：模型看到完整的 inputSchema，调用前放行优先地校验。
+- ⚠️ A2A 缺省执行器遇中断回 `TASK_STATE_INPUT_REQUIRED`（原来 FAILED + `{agent_interrupted, Type}`）；
+  `pause_store => none` 恢复旧行为。
+- AG-UI：run 已发终态事件、进程未退出时 `stop_run` 回 `false`。
+- `add_capability` 把 `list_changed` 映射成 `listChanged`，值为 `false` 的子能力不再发出；server 读 `resource_templates` 选项。
+- MCP Skills：`skills_page_size` 改为 `skills/list` 的分页大小（原来是目录上限，超了 server 起不来）；没有 frontmatter 的旧
+  `SKILL.md` 照发但记 warning（按规范核对的客户端会拒绝加载）；modern 下读不存在的 `skill://` 资源回 -32602（原 -32002）。
+
+### Fixed
+
+- AG-UI 终态事件先于会话状态发出：订阅者收到 RUN_FINISHED 立刻起下一轮会被判 busy / 读到 running。
+- MCP adapter 有损转换读错 map，嵌套对象的 properties 一律丢失。
+- MCP client：gun 2.x 的 5 元 `gun_down` 让 client 崩溃；4xx 且正文是 JSON-RPC 错误（如 -32020）时整个 client 断开。
+- MCP server：legacy 会话里工具返回 task 时对 `legacy` 做 `maps:get` 崩溃（现在按 initialize 声明的扩展过 -32021 闸）。
+
 ## [2.9.0] - 2026-12-07
 
 ### Changed
