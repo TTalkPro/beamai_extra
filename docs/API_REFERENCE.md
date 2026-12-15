@@ -838,6 +838,12 @@ Tools = beamai_tool_registry:from_config(#{
 }).
 ```
 
+⚠️ 上游 beamai 3.2.0 起，注册期校验工具名：不合 `^[a-zA-Z0-9_-]{1,64}$` 抛
+`error({invalid_tool_name, Name, 建议名})`（名字不是 binary 时建议名为 `undefined`）。
+`beamai_chat_client:add_tool/2`、`add_tools/2`、`add_tool_module/2` 都经由注册表，行为相同。
+外来工具（MCP server 等）在接入时清洗名字即可，见
+[beamai_mcp 适配器](#beamai_mcp---mcp-协议)。
+
 ---
 
 ## beamai_core - 核心模块
@@ -1216,6 +1222,29 @@ beamai_mcp_server:register_tool(Server, Tool).
 -spec register_resource(pid(), resource_def()) -> ok.
 beamai_mcp_server:register_resource(Server, Resource).
 ```
+
+### 适配器
+
+```erlang
+%% MCP 工具 → beamai 工具（input_schema 原样透传；名字按 provider 规则清洗）
+-spec mcp_tool_to_beamai_tool(tool()) -> beamai_tool().
+beamai_mcp_adapter:mcp_tool_to_beamai_tool(Tool).
+
+-spec mcp_tools_to_beamai_tools([tool()]) -> [beamai_tool()].
+beamai_mcp_adapter:mcp_tools_to_beamai_tools(Tools).
+```
+
+⚠️ 工具名会被清洗成 provider 认的名字（`^[a-zA-Z0-9_-]{1,64}$`）：MCP server 的工具名
+常带 `.` `/`，原样发给模型会被 provider 400，也会撞上 beamai 3.2.0 的注册期报错
+（`error({invalid_tool_name, Name, Suggested})`）。清洗用
+`beamai_tool:sanitize_name/1`，同一批撞名的再加哈希后缀；**原名保留在
+`metadata => #{mcp_name => 原名}`**，调 MCP server 时用的仍是原名。
+
+⚠️ **JSON Schema → atom-key DSL**：适配器还会把 JSON Schema 近似转换成 BeamAI 参数 DSL
+（`parameters`），其中结构键和类型值是 atom（`type`、`required`、`object`、`string` 等）。
+远端属性名与枚举值保持 binary，不会从外部输入新建 atom。原始 `input_schema` 仍原样透传，
+上游优先生用它做 lenient 校验；转换会省略 `oneOf` / `allOf` / `$ref` / `patternProperties`
+等未支持关键字。不要把该投影当作完整 schema 或安全边界。
 
 ---
 

@@ -61,7 +61,10 @@
 %%
 %% MCP tool 使用 record 结构，beamai_agent 使用 map。
 %% 主要转换：
-%% - name 保持不变
+%% - name 清洗成 provider 认的工具名（`^[a-zA-Z0-9_-]{1,64}$`，OpenAI 与 Anthropic
+%%   的交集；规则用 beamai 的 `beamai_tool:sanitize_name/1`）：MCP server 的工具名常带 `.` `/`，原样发出去
+%%   会被 provider 400。原名记在 `metadata => #{mcp_name => 原名}`；handler 是 MCP
+%%   侧的闭包，调 server 时用的仍是原名
 %% - description 保持不变
 %% - input_schema（JSON Schema）**原样**作为 beamai tool 的 `input_schema`：
 %%   beamai ≥ 2.3 把它原样发给模型，并在调用前按放行优先（lenient）模式校验
@@ -79,20 +82,36 @@ mcp_tool_to_beamai_tool(#mcp_tool{
     handler = Handler
 }) ->
     #{
-        name => Name,
+        name => beamai_tool:sanitize_name(Name),
         description => Description,
         input_schema => InputSchema,
         parameters => json_schema_to_parameters(InputSchema),
-        handler => adapt_handler(Handler)
+        handler => adapt_handler(Handler),
+        metadata => #{mcp_name => Name}
     }.
 
 %% @doc 批量转换 MCP tools
+%%
+%% 名字清洗同 mcp_tool_to_beamai_tool/1；同一批里清洗后撞名（`a.b` 与 `a/b` 都成
+%% `a_b`，或撞上另一个本来就合法的名字）的，被改过名的那些再加 6 位哈希后缀
+%% （由原名算出，确定性）。本来就合法的名字不动。
 %%
 %% @param McpTools MCP 工具列表
 %% @returns beamai_agent 工具列表
 -spec mcp_tools_to_beamai_tools([#mcp_tool{}]) -> [map()].
 mcp_tools_to_beamai_tools(McpTools) ->
-    [mcp_tool_to_beamai_tool(T) || T <- McpTools].
+    Tools = [mcp_tool_to_beamai_tool(T) || T <- McpTools],
+    Counts = lists:foldl(fun(#{name := N}, Acc) -> maps:update_with(N, fun(C) -> C + 1 end, 1, Acc) end,
+                         #{}, Tools),
+    [case Tool of
+         #{name := N, metadata := #{mcp_name := Orig}} when N =/= Orig ->
+             case maps:get(N, Counts) > 1 of
+                 true -> Tool#{name => hashed_name(N, Orig)};
+                 false -> Tool
+             end;
+         _ ->
+             Tool
+     end || Tool <- Tools].
 
 %% @doc 适配 MCP handler 为 beamai_agent handler (arity/1)
 %%
@@ -232,11 +251,27 @@ format_error(Error) ->
 %% 内部函数
 %%====================================================================
 
+%% @private 同一批撞名时：截到 57 个字符 + `_` + 原名的 6 位哈希（总长 ≤ 64）
+-spec hashed_name(binary(), binary()) -> binary().
+hashed_name(Clean, Orig) ->
+    Prefix = case byte_size(Clean) > 57 of
+                 true -> binary:part(Clean, 0, 57);
+                 false -> Clean
+             end,
+    <<Prefix/binary, "_", (name_hash(Orig))/binary>>.
+
+-spec name_hash(binary()) -> binary().
+name_hash(Name) ->
+    iolist_to_binary(io_lib:format("~6.16.0b", [erlang:phash2(Name, 16#1000000)])).
+
 %% @private 把 MCP 的 JSON Schema 转成 beamai_tool 参数 DSL。
 %%
 %% beamai_tool:build_json_schema/1 把 parameters map 的每一项当作“参数声明”，
 %% 不能直接接收 JSON Schema。这里保留 type、description、required、enum、
 %% items 和 properties；其它关键字不影响 beamai 当前执行路径，先安全省略。
+%% 投影的固定结构键与类型值是 atom，但远端属性名 / 枚举值保持 binary；
+%% 不从外部输入新建 atom。原始 input_schema 仍透传并在 beamai 执行路径优先，
+%% 因此本投影只是兼容用的近似，不是完整 schema 或安全边界。
 -spec json_schema_to_parameters(map()) -> map().
 json_schema_to_parameters(Schema) ->
     case schema_type(Schema) of

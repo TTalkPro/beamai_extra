@@ -160,10 +160,23 @@ beamai_mcp_types:with_display(Tool, Display) -> Tool.
 ### beamai_mcp_adapter
 
 ```erlang
-%% MCP 工具 → beamai 工具（input_schema 原样透传）
+%% MCP 工具 → beamai 工具（input_schema 原样透传；名字按 provider 规则清洗）
 beamai_mcp_adapter:mcp_tool_to_beamai_tool(Tool) -> beamai_tool().
 beamai_mcp_adapter:mcp_tools_to_beamai_tools(Tools) -> [beamai_tool()].
 ```
+
+工具名会被清洗成 provider 认的名字（`^[a-zA-Z0-9_-]{1,64}$`，OpenAI 与 Anthropic 的交集）：
+MCP server 的工具名常带 `.` `/` 等字符，原样发给模型会被 provider 400。清洗规则用
+`beamai_tool:sanitize_name/1`（非法字符 → `_`，超 64 截断并补 6 位哈希），
+同一批里清洗后撞名的再加哈希后缀。**原名保留在 `metadata => #{mcp_name => 原名}`**，
+调 MCP server 时用的仍是原名。
+
+⚠️ **Schema 转换风险**：`input_schema` 原样透传，同时 JSON Schema 会被近似转换成
+`parameters` 参数 DSL。DSL 使用固定 atom 键（`type` / `required` / `description` /
+`items` / `properties`）和有限的类型 atom；远端属性名、枚举值保持 binary，不会从外部输入
+新建 atom。但这是近似投影，`oneOf` / `allOf` / `$ref` / `patternProperties` / 数值边界等
+未支持关键字会被省略；上游执行路径优先生效的是原始 `input_schema`（lenient 校验）。
+不要把该投影当作完整 schema 或安全边界；对高风险 MCP server，应先审查其 schema。
 
 ## 使用示例
 

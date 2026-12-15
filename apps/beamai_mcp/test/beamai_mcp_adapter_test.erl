@@ -313,3 +313,50 @@ input_schema_test_() ->
           ?assertMatch(#{reason := invalid_tool_args}, Reason)
       end}
     ].
+
+%%====================================================================
+%% 测试：工具名清洗（provider 规则 ^[a-zA-Z0-9_-]{1,64}$）
+%%====================================================================
+
+%% 模拟 MCP client 侧的工具：handler 闭包按**原名**调 server，这里把收到的名字回显
+remote_tool(Name) ->
+    #mcp_tool{name = Name, description = <<"d">>,
+              input_schema = #{<<"type">> => <<"object">>},
+              handler = fun(_Args) ->
+                                {ok, [#{<<"type">> => <<"text">>, <<"text">> => Name}]}
+                        end}.
+
+name_sanitize_test_() ->
+    [{"a.b/c → a_b_c，metadata 留原名，server 收到原名",
+      fun() ->
+          T = beamai_mcp_adapter:mcp_tool_to_beamai_tool(remote_tool(<<"a.b/c">>)),
+          ?assertEqual(<<"a_b_c">>, maps:get(name, T)),
+          ?assertEqual(#{mcp_name => <<"a.b/c">>}, maps:get(metadata, T)),
+          Handler = maps:get(handler, T),
+          ?assertEqual({ok, <<"a.b/c">>}, Handler(#{}))
+      end},
+     {"合法名字不动",
+      ?_assertEqual(<<"ok-name_1">>,
+                    maps:get(name, beamai_mcp_adapter:mcp_tool_to_beamai_tool(remote_tool(<<"ok-name_1">>))))},
+     {"超 64 截断 + 6 位哈希",
+      fun() ->
+          Long = binary:copy(<<"x.">>, 50),
+          N = maps:get(name, beamai_mcp_adapter:mcp_tool_to_beamai_tool(remote_tool(Long))),
+          ?assertEqual(64, byte_size(N)),
+          ?assert(beamai_tool:valid_name(N))
+      end},
+     {"全是非法字符 ⇒ tool_ + 哈希",
+      ?_assertMatch(<<"tool_", _:6/binary>>, beamai_tool:sanitize_name(<<"查询"/utf8>>))},
+     {"同一批撞名：改过名的加哈希，本来合法的不动",
+      fun() ->
+          Tools = beamai_mcp_adapter:mcp_tools_to_beamai_tools(
+                    [remote_tool(<<"a_b">>), remote_tool(<<"a.b">>), remote_tool(<<"a/b">>)]),
+          [N1, N2, N3] = [maps:get(name, T) || T <- Tools],
+          ?assertEqual(<<"a_b">>, N1),
+          ?assertMatch(<<"a_b_", _:6/binary>>, N2),
+          ?assertMatch(<<"a_b_", _:6/binary>>, N3),
+          ?assertNotEqual(N2, N3),
+          ?assert(lists:all(fun beamai_tool:valid_name/1, [N1, N2, N3])),
+          [_, T2, _] = Tools,
+          ?assertEqual({ok, <<"a.b">>}, (maps:get(handler, T2))(#{}))
+      end}].

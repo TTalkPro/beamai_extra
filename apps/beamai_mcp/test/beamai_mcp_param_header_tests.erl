@@ -97,3 +97,23 @@ schema(Properties) ->
 
 string_property(Name) ->
     #{<<"type">> => <<"string">>, <<"x-mcp-header">> => Name}.
+
+%% 属性名来自远端 server 的 tools/list（外部输入）：每次换一批名字也不能新建 atom
+%% （atom 不回收，原来 direct_value/2 用 binary_to_atom/2）
+no_atom_growth_from_remote_schema_test() ->
+    Run = fun(I) ->
+              Tag = integer_to_binary(I),
+              Prop = <<"remote_prop_", Tag/binary>>,
+              Nested = <<"remote_obj_", Tag/binary>>,
+              Schema = schema(#{Prop => string_property(<<"P", Tag/binary>>),
+                                Nested => #{<<"properties">> =>
+                                                #{<<"leaf_", Tag/binary>> =>
+                                                      #{<<"type">> => <<"string">>,
+                                                        <<"x-mcp-header">> => <<"L", Tag/binary>>}}}}),
+              _ = beamai_mcp_param_headers:build_headers(Schema, #{}),
+              _ = beamai_mcp_param_headers:validate(Schema, #{}, [])
+          end,
+    Run(0),
+    Before = erlang:system_info(atom_count),
+    lists:foreach(Run, lists:seq(1, 2000)),
+    ?assertEqual(Before, erlang:system_info(atom_count)).

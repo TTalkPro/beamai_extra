@@ -155,10 +155,31 @@ beamai_mcp_types:with_display(Tool, Display) -> Tool.
 ### beamai_mcp_adapter
 
 ```erlang
-%% MCP tool -> beamai tool (input_schema is passed through verbatim)
+%% MCP tool -> beamai tool (input_schema is passed through verbatim; the name
+%% is sanitized to a provider-legal name)
 beamai_mcp_adapter:mcp_tool_to_beamai_tool(Tool) -> beamai_tool().
 beamai_mcp_adapter:mcp_tools_to_beamai_tools(Tools) -> [beamai_tool()].
 ```
+
+Tool names are sanitized to a provider-legal name (`^[a-zA-Z0-9_-]{1,64}$`, the
+intersection of the OpenAI and Anthropic rules): MCP server tool names often
+contain `.` or `/`, and sending them verbatim gets a 400 from the provider. The
+cleanup uses `beamai_tool:sanitize_name/1` (illegal characters become `_`,
+names longer than 64 are truncated and get a 6-character hash suffix); names
+that still collide within one batch get an extra hash suffix. **The original
+name is kept in `metadata => #{mcp_name => OriginalName}`**, and calls to the
+MCP server still use the original name.
+
+⚠️ **Schema conversion risk**: `input_schema` is passed through verbatim, while
+JSON Schema is also approximated as the `parameters` DSL. That DSL uses fixed
+atom keys (`type`, `required`, `description`, `items`, `properties`) and a small
+set of type atoms; remote property names and enum values stay binaries and no
+atoms are created from external input. However, this is an approximation:
+unsupported keywords such as `oneOf`, `allOf`, `$ref`, `patternProperties`, and
+numeric bounds are omitted. The original `input_schema` takes precedence in the
+upstream execution path (lenient validation). Do not treat the projection as a
+complete schema or security boundary; review the schema for high-risk MCP
+servers.
 
 ## Examples
 

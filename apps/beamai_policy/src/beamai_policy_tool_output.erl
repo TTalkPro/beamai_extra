@@ -354,7 +354,11 @@ lookup(Store, Id) ->
 arg(Args, Key, Default) ->
     case maps:find(Key, Args) of
         {ok, V} -> V;
-        error -> maps:get(binary_to_atom(Key, utf8), Args, Default)
+        %% 不用 binary_to_atom/2：atom 不回收，不从任何输入新建 atom
+        error ->
+            try maps:get(binary_to_existing_atom(Key, utf8), Args, Default)
+            catch error:badarg -> Default
+            end
     end.
 
 to_int(I, _D) when is_integer(I) -> I;

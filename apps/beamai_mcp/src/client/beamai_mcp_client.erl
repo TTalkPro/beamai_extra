@@ -1112,6 +1112,12 @@ with_extensions(Caps, #data{extensions = Ext}) ->
     end,
     Caps#{<<"extensions">> => maps:merge(Existing, Ext)}.
 
+%% @private 按**已存在的** atom 键取值；该 atom 不存在 ⇒ map 里不可能有这个键
+existing_atom_get(Key, Map) ->
+    try maps:get(binary_to_existing_atom(Key, utf8), Map, undefined)
+    catch error:badarg -> undefined
+    end.
+
 %% @private W3C Trace Context（SEP-414）：只放行三个标准键，值转 binary。
 trace_meta(#data{trace_context = undefined}) ->
     #{};
@@ -1124,8 +1130,8 @@ trace_meta(#data{trace_context = TC}) ->
     case is_map(Map) of
         true ->
             lists:foldl(fun(Key, Acc) ->
-                AtomKey = binary_to_atom(Key, utf8),
-                case maps:get(Key, Map, maps:get(AtomKey, Map, undefined)) of
+                %% 不用 binary_to_atom/2：atom 不回收，不从任何输入新建 atom
+                case maps:get(Key, Map, existing_atom_get(Key, Map)) of
                     undefined -> Acc;
                     Value -> Acc#{Key => to_binary(Value)}
                 end

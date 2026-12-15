@@ -6,12 +6,17 @@
 
 ## 上游 BeamAI
 
-上游依赖通过 `git_subdir` 引入，`rebar.config` 声明 `{tag, "v3.0.0"}`；
+上游依赖通过 `git_subdir` 引入，`rebar.config` 声明 `{tag, "v3.2.1"}`；
 实际构建以提交过的 `rebar.lock` 为准。当前三个上游应用都锁定在：
 
 ```text
-9bbb3d03355844e840384606f426d91170b8521f
+ef6b12f701ab5a62ae8e186eaa1966e6b0ece0e3
 ```
+
+v3.2.1 的工具参数强转使用精确十进制解析：integer 不经浮点、不截断，数字串 / JSON 浮点
+超出可安全表示范围时拒绝；强转与校验不从输入新建 atom。注意，本仓 MCP adapter 会把
+MCP JSON Schema 近似投影成固定 atom 键的参数 DSL，远端属性名 / 枚举值保持 binary；原始
+`input_schema` 仍透传且优先做 lenient 校验，未支持 schema 关键字会被省略。
 
 只读校验：
 

@@ -376,9 +376,8 @@ declaration_key(Declaration) ->
 
 direct_value(Map, Key) ->
     Binary = key_binary(Key),
-    Atom = binary_to_atom(Binary, utf8),
     case maps:get(Binary, Map, undefined) of
-        undefined -> maps:get(Atom, Map, undefined);
+        undefined -> existing_atom_get(Binary, Map);
         Value -> Value
     end.
 
@@ -413,8 +412,16 @@ value_key(Map, Atom) when is_atom(Atom) ->
     end;
 value_key(Map, Binary) when is_binary(Binary) ->
     case maps:get(Binary, Map, undefined) of
-        undefined -> maps:get(binary_to_atom(Binary, utf8), Map, undefined);
+        undefined -> existing_atom_get(Binary, Map);
         Value -> Value
+    end.
+
+%% @private 按**已存在的** atom 键取值（该 atom 不存在 ⇒ map 里不可能有这个键）。
+%% 不用 binary_to_atom/2：声明路径里的属性名来自工具 schema——作为 MCP 客户端时是远端
+%% server 的 tools/list，属于外部输入；atom 不回收，不从外部输入新建 atom。
+existing_atom_get(Binary, Map) ->
+    try maps:get(binary_to_existing_atom(Binary, utf8), Map, undefined)
+    catch error:badarg -> undefined
     end.
 
 child_schema(Schema, Key) ->

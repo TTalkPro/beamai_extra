@@ -1,5 +1,47 @@
 # Changelog
 
+## [Unreleased]
+
+## [3.0.0] - 2026-12-15
+
+上游依赖升到 beamai v3.2.1，同步其工具 schema 强转修复；上游 v3.1.0 / v3.2.0 起的
+注册期工具名校验（不合 `^[a-zA-Z0-9_-]{1,64}$` 抛 `error({invalid_tool_name, Name, 建议名})`）
+也已由本仓 MCP adapter 清洗外来工具名来适配。
+
+### Changed
+
+- 本仓库各应用版本号与 relx release 版本统一升到 `3.0.0`。
+- 上游 BeamAI 依赖升级到 `v3.2.1` tag（commit `ef6b12f701ab5a62ae8e186eaa1966e6b0ece0e3`），`beamai_core` /
+  `beamai_llm` / `beamai_agent` 同步；`rebar.lock`、`scripts/check_dependency_lock.escript` 与依赖文档随之更新。
+  v3.2.0：注册期工具名校验（`beamai_tool_registry:add/2` 遇非法名抛 `error({invalid_tool_name, Name, Suggested})`，
+  `beamai_chat_client:add_tool/2` / `add_tools/2` / `add_tool_module/2` 同一路径）。
+  v3.2.1：数字串按精确十进制解析（integer 不经浮点、不截断，`"1e3"` 可用于数字字段，
+  超过 ±2^53 的 JSON 浮点整数拒绝），并且强转 / 校验不从输入新建 atom。
+
+  上游 v3.1.0 还引入 provider 感知的 strict（工具 `strict` / provider `strict_tools`，适配器按 provider 选
+  `openai_strict` / `anthropic_strict`）、嵌套可选参数给 null 视同没给、工具名校验、`input_examples` /
+  `wire_extra`（beamai designs/tool_schema_wire.md）。
+
+### Fixed
+
+- **不再从外部输入新建 atom**（外部反馈，见 beamai feedbacks/2026-12-14-coercion-atoms-and-integer-forms.md）：
+  `beamai_mcp_param_headers` 的 `direct_value/2` 用 `binary_to_atom/2` 取带 `x-mcp-header` 注解的属性——作为 MCP 客户端时这些属性名
+  来自远端 server 的 `tools/list`，server 每换一批名字 atom 表就涨一批（atom 不回收；旧代码 2000 次调用漏 4000 个）。改为先 binary 键、
+  再**已存在的** atom 键；同样改了 `value_key/2`、`beamai_mcp_client` 的 trace context 取值、`beamai_policy_tool_output` 的参数取值
+  （这三处键是字面量，有界，一并改掉）。回归测试 `beamai_mcp_param_header_tests:no_atom_growth_from_remote_schema_test`（变异验证过）。
+
+  **MCP adapter 的 schema 投影会生成 BeamAI 参数 DSL 的固定 atom 键与有限类型 atom**
+  （`type` / `required` / `description` / `items` / `properties` 等），但远端属性名、枚举值
+  保持 binary，不从外部输入新建 atom。注意这是近似投影：未支持的 JSON Schema 关键字会被
+  省略；原始 `input_schema` 仍原样透传，并在上游执行路径优先生效（lenient 校验）。不要把
+  该投影当作完整 schema 或安全边界。
+
+- `beamai_mcp_adapter`：MCP 工具名清洗成 provider 认的工具名（`^[a-zA-Z0-9_-]{1,64}$`，OpenAI 与 Anthropic 的交集；
+  原来 `a.b/c` 这类名字原样发出去会被 provider 400）：非法字符 → `_`，超 64 截断 + 6 位哈希，`mcp_tools_to_beamai_tools/1`
+  同一批撞名的再加哈希；原名记在 `metadata => #{mcp_name => 原名}`，handler 调 server 仍用原名。清洗规则直接用 beamai 3.1 的
+  `beamai_tool:sanitize_name/1`（beamai designs/tool_schema_wire.md §4），撞名加哈希在本仓做。
+  这样接入 MCP 工具时不再撞上 beamai 3.2.0 的注册期报错。
+
 ## [2.10.0] - 2026-12-14
 
 借鉴 clj-agent 0.7～1.0，设计见 [designs/clj_agent_borrow.md](designs/clj_agent_borrow.md)，

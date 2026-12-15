@@ -811,6 +811,14 @@ Tools = beamai_tool_registry:from_config(#{
 }).
 ```
 
+⚠️ From upstream beamai 3.2.0 the registry validates tool names at
+registration time: a name that does not match `^[a-zA-Z0-9_-]{1,64}$` raises
+`error({invalid_tool_name, Name, Suggested})` (the suggestion is `undefined`
+when the name is not a binary). `beamai_chat_client:add_tool/2`, `add_tools/2`
+and `add_tool_module/2` all go through the registry and behave the same way.
+External tools (MCP servers and friends) should be sanitized on ingestion, see
+the [beamai_mcp adapter](#beamai_mcp---mcp-protocol).
+
 ---
 
 ## beamai_core - Core Module
@@ -1069,6 +1077,36 @@ beamai_mcp_server:register_tool(Server, Tool).
 -spec register_resource(pid(), resource_def()) -> ok.
 beamai_mcp_server:register_resource(Server, Resource).
 ```
+
+### Adapter
+
+```erlang
+%% MCP tool -> beamai tool (input_schema is passed through verbatim; the name
+%% is sanitized to a provider-legal name)
+-spec mcp_tool_to_beamai_tool(tool()) -> beamai_tool().
+beamai_mcp_adapter:mcp_tool_to_beamai_tool(Tool).
+
+-spec mcp_tools_to_beamai_tools([tool()]) -> [beamai_tool()].
+beamai_mcp_adapter:mcp_tools_to_beamai_tools(Tools).
+```
+
+⚠️ Tool names are sanitized to a provider-legal name (`^[a-zA-Z0-9_-]{1,64}$`):
+MCP server tool names often contain `.` or `/`, which gets a 400 from the
+provider and also trips beamai 3.2.0's registration-time rejection
+(`error({invalid_tool_name, Name, Suggested})`). The cleanup uses
+`beamai_tool:sanitize_name/1`; names that still collide within one batch get
+an extra hash suffix. **The original name is kept in
+`metadata => #{mcp_name => OriginalName}`**, and calls to the MCP server still
+use the original name.
+
+⚠️ **JSON Schema -> atom-key DSL**: the adapter also approximates JSON Schema as
+the BeamAI parameter DSL (`parameters`). Its structural keys and type values are
+atoms (`type`, `required`, `object`, `string`, and friends). Remote property
+names and enum values stay binaries, and no atoms are created from external
+input. The original `input_schema` is still passed through and takes precedence
+in upstream lenient validation; conversion omits unsupported keywords such as
+`oneOf`, `allOf`, `$ref`, and `patternProperties`. Do not treat the projection
+as a complete schema or security boundary.
 
 ---
 

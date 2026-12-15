@@ -6,12 +6,20 @@ This document describes the runtime and application dependencies for the current
 
 ## Upstream BeamAI
 
-Upstream applications are fetched with `git_subdir`. `rebar.config` declares `{tag, "v3.0.0"}`;
+Upstream applications are fetched with `git_subdir`. `rebar.config` declares `{tag, "v3.2.1"}`;
 the committed `rebar.lock` is authoritative for builds. All three upstream applications currently resolve to:
 
 ```text
-9bbb3d03355844e840384606f426d91170b8521f
+ef6b12f701ab5a62ae8e186eaa1966e6b0ece0e3
 ```
+
+Since v3.2.1, tool argument coercion parses numeric strings as exact decimals:
+integer values do not pass through floating point or get truncated, and numbers
+outside the safe range are rejected. Coercion and validation do not create atoms
+from input. Note that this repository's MCP adapter approximates MCP JSON Schema
+as a parameter DSL with fixed atom keys; remote property names and enum values
+remain binaries. The original `input_schema` is still passed through and takes
+precedence for lenient validation, while unsupported schema keywords are omitted.
 
 Read-only verification:
 

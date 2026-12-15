@@ -8,7 +8,7 @@
 
 基于 [BeamAI](https://github.com/TTalkPro/beamai) 的高性能 AI Agent 扩展框架，提供完整的 Agent 开发工具链。
 
-本项目依赖 [BeamAI 核心库](https://github.com/TTalkPro/beamai) 的 v3.0.0 tag，包含以下扩展功能：
+本项目依赖 [BeamAI 核心库](https://github.com/TTalkPro/beamai) 的 v3.2.1 tag，包含以下扩展功能：
 
 ## 特性
 
@@ -30,6 +30,11 @@
   - Agent-to-Agent 通信协议（A2A 1.0：JSON-RPC 与 HTTP+JSON 两种绑定、SSE 流式、
     任务中断续接、多份推送配置、扩展名片与 JWS 签名、任务与推送配置可插拔存储）
   - Model Context Protocol 集成（默认 `2026-07-28` modern era，legacy 可显式启用）
+    - 外来工具名按 provider 规则清洗（`^[a-zA-Z0-9_-]{1,64}$`），原名留在
+      `metadata.mcp_name`，调 MCP server 仍用原名
+    - ⚠️ JSON Schema 会被近似转换成 BeamAI 参数 DSL（固定 atom 键 / 类型）；
+      原始 `input_schema` 仍透传并优先用于 lenient 校验。未支持关键字会省略，
+      不要把该投影当作完整 schema 或安全边界
   - Agent 事件流运行时：会话持久化、断线重连、状态差分、认证与限流、SubAgent lane
 
 - **安全扩展**: 隐私脱敏与命令沙盒
@@ -273,7 +278,7 @@ apps/
 ```
 
 **依赖说明：**
-- 本项目通过 `rebar.config` 依赖 [BeamAI](https://github.com/TTalkPro/beamai) 的 v3.0.0 tag
+- 本项目通过 `rebar.config` 依赖 [BeamAI](https://github.com/TTalkPro/beamai) 的 v3.2.1 tag
 - 核心功能（ChatClient、LLM、SimpleAgent）由 BeamAI 提供
 - 本项目专注于协议支持（A2A、MCP、AG-UI）、工具系统和 RAG 功能
 
