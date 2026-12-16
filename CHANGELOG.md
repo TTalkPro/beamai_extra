@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-16
+
+上游依赖升到 beamai v3.3.0（内置 compaction memory provider，种子 provider 改名）。
+
+### Changed
+
+- 本仓库各应用版本号与 relx release 版本统一升到 `3.1.0`。
+- 上游 BeamAI 依赖升级到 `v3.3.0` tag（commit `203c85d4af3f51cdaed86bade1c492dc9376d9c8`），`beamai_core` /
+  `beamai_llm` / `beamai_agent` 同步。上游新增内置压缩记忆 provider
+  `beamai_memory_provider_compaction`（Agent memory 可用 `{compaction, Opts}` 或 `{compaction, Threshold}`），
+  并把只读种子 provider 规范命名为 `beamai_memory_provider_seed`；旧模块 `beamai_agent_seed_memory`
+  保留为 deprecated 别名。窗口裁剪和委派 fork 现在会护住最后一条用户消息。
+
+### Fixed
+
+- MCP subscriptions HTTP 测试不再假设收到 SSE 首帧时已经完成 registry 注册；改为等待订阅计数，
+  消除全量 EUnit 下的时序竞态。
+- `beamai_mcp_client` 在 connecting 状态补上兜底 info 子句：传输层的超时 / 连接失败通知
+  （如 `{beamai_mcp_http, Pid, Ref, timeout}`）不再让客户端 function_clause 崩溃，
+  连接改由 init_timeout 正常收尾。
+
 ## [3.0.0] - 2026-12-15
 
 上游依赖升到 beamai v3.2.1，同步其工具 schema 强转修复；上游 v3.1.0 / v3.2.0 起的

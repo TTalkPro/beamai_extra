@@ -1,6 +1,6 @@
 {application, beamai_rag, [
     {description, "Agent Framework RAG Layer"},
-    {vsn, "3.0.0"},
+    {vsn, "3.1.0"},
     {registered, []},
     {applications, [
         kernel,

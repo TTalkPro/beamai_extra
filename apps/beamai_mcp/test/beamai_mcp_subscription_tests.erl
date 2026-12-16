@@ -96,7 +96,7 @@ listen_streams_publications_and_cleans_up({Registry, Url}) ->
     #{<<"result">> := #{<<"subscriptionId">> := _Id}} = Response,
     ?assertEqual(<<"complete">>,
                  maps:get(<<"resultType">>, maps:get(<<"result">>, Response))),
-    ?assertEqual(1, beamai_mcp_subscriptions:count(Registry)),
+    wait_count(Registry, 1),
     beamai_mcp_subscriptions:publish_tool_changed(Registry),
     NotificationEvent = receive_data(Conn, Stream),
     ?assertMatch({_, [#{data := _}]}, beamai_sse:parse(NotificationEvent)),

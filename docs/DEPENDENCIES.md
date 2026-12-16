@@ -6,12 +6,15 @@
 
 ## 上游 BeamAI
 
-上游依赖通过 `git_subdir` 引入，`rebar.config` 声明 `{tag, "v3.2.1"}`；
+上游依赖通过 `git_subdir` 引入，`rebar.config` 声明 `{tag, "v3.3.0"}`；
 实际构建以提交过的 `rebar.lock` 为准。当前三个上游应用都锁定在：
 
 ```text
-ef6b12f701ab5a62ae8e186eaa1966e6b0ece0e3
+203c85d4af3f51cdaed86bade1c492dc9376d9c8
 ```
+
+v3.3.0 内置 `beamai_memory_provider_compaction` 压缩记忆 provider，并把只读种子 provider 规范命名为
+`beamai_memory_provider_seed`（旧名 `beamai_agent_seed_memory` 保留为 deprecated 别名）。
 
 v3.2.1 的工具参数强转使用精确十进制解析：integer 不经浮点、不截断，数字串 / JSON 浮点
 超出可安全表示范围时拒绝；强转与校验不从输入新建 atom。注意，本仓 MCP adapter 会把

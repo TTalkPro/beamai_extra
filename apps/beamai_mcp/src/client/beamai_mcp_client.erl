@@ -674,6 +674,14 @@ connecting(info, {response, ReqId, Response}, #data{pending_requests = Pending} 
             end
     end;
 
+%% 静默吞掉未识别的 info：传输层的超时 / 连接失败通知（如
+%% {beamai_mcp_http, Pid, Ref, timeout}）会直接落进来——没有这条子句就是
+%% function_clause，客户端进程崩掉，调用方还卡在 await_connected 里。
+%% 连接本身仍由 init_timeout 收尾，不必在这里提前断开。
+connecting(info, Msg, Data) ->
+    logger:debug("MCP client ignoring info in connecting: ~p", [Msg]),
+    {keep_state, Data};
+
 connecting({call, From}, get_state, Data) ->
     {keep_state, Data, [{reply, From, {ok, connecting}}]};
 

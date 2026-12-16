@@ -6,12 +6,17 @@ This document describes the runtime and application dependencies for the current
 
 ## Upstream BeamAI
 
-Upstream applications are fetched with `git_subdir`. `rebar.config` declares `{tag, "v3.2.1"}`;
+Upstream applications are fetched with `git_subdir`. `rebar.config` declares `{tag, "v3.3.0"}`;
 the committed `rebar.lock` is authoritative for builds. All three upstream applications currently resolve to:
 
 ```text
-ef6b12f701ab5a62ae8e186eaa1966e6b0ece0e3
+203c85d4af3f51cdaed86bade1c492dc9376d9c8
 ```
+
+BeamAI v3.3.0 adds the built-in compaction memory provider
+(`beamai_memory_provider_compaction`) and renames the read-only seed provider to
+`beamai_memory_provider_seed` (the legacy `beamai_agent_seed_memory` name remains as a
+deprecated alias).
 
 Since v3.2.1, tool argument coercion parses numeric strings as exact decimals:
 integer values do not pass through floating point or get truncated, and numbers
