@@ -6,11 +6,11 @@
 
 ## 上游 BeamAI
 
-上游依赖通过 `git_subdir` 引入，`rebar.config` 声明 `{tag, "v3.4.0"}`；
+上游依赖通过 `git_subdir` 引入，`rebar.config` 声明 `{tag, "v3.4.1"}`；
 实际构建以提交过的 `rebar.lock` 为准。当前三个上游应用都锁定在：
 
 ```text
-13654681b5b82152109376ec353ff754395fd464
+19d00bf165dc8158b63da3c5d52e447306be5bdb
 ```
 
 v3.4.0 让 agent 恢复载荷支持显式多模态 `content`，并提供可选的

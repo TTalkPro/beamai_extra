@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.2.1] - 2026-12-17
+
+### Changed
+
+- 上游 BeamAI 依赖升级到 `v3.4.1` tag（commit
+  `19d00bf165dc8158b63da3c5d52e447306be5bdb`），`beamai_core` / `beamai_llm` / `beamai_agent`
+  同步；`rebar.lock`、`scripts/check_dependency_lock.escript` 与依赖文档随之更新。
+  上游 3.4.1 新增多轮 HITL 回归判据 `resume_then_ask_again_test`（续跑仍带中断工具
+  specs、再调一次仍走暂停）——本仓 AG-UI runner 的续跑路径核过一遍，`with_agent`
+  对新跑与续跑统一挂 `with_frontend_tools`，原实现即正确；补回归判据
+  `called_again_after_resume`（第 1、2 轮都调前端工具、都挂起且 kind=frontend-tool）。
+- 本仓库各应用版本号与 relx release 版本统一升到 `3.2.1`。
+
 ## [3.2.0] - 2026-12-17
 
 ### Added

@@ -6,11 +6,11 @@ This document describes the runtime and application dependencies for the current
 
 ## Upstream BeamAI
 
-Upstream applications are fetched with `git_subdir`. `rebar.config` declares `{tag, "v3.4.0"}`;
+Upstream applications are fetched with `git_subdir`. `rebar.config` declares `{tag, "v3.4.1"}`;
 the committed `rebar.lock` is authoritative for builds. All three upstream applications currently resolve to:
 
 ```text
-13654681b5b82152109376ec353ff754395fd464
+19d00bf165dc8158b63da3c5d52e447306be5bdb
 ```
 
 BeamAI v3.4.0 adds explicit multimodal `content` to agent resume payloads and the optional
