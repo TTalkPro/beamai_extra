@@ -29,6 +29,7 @@ frontend_tools_test_() ->
     {setup, fun setup/0, fun cleanup/1,
      [fun advertised_to_model/0,
       fun full_round_trip/0,
+      fun called_again_after_resume/0,
       fun server_side_tool_wins_on_name_clash/0,
       fun malformed_entries_ignored/0]}.
 
@@ -211,3 +212,78 @@ malformed_entries_ignored() ->
         beamai_agui_thread:clear(<<"t-fe-junk">>),
         meck:unload(beamai_chat_model)
     end.
+
+%% 续跑之后模型还要能再调同一把前端工具：「检查 → 改 → 再检查」的第二轮。
+%% mock：第 1、2 次调用都调 pick_file，第 3 次给最终答案——两轮暂停都得被认成
+%% 前端工具，且每一轮下发给模型的 tools 里都含它。
+called_again_after_resume() ->
+    Thread = <<"t-fe-again">>,
+    Tools = [fe_tool(<<"pick_file">>)],
+    ok = flush_tools(),
+    Self = self(),
+    CC = counters:new(1, []),
+    meck:new(beamai_chat_model, [passthrough]),
+    meck:expect(beamai_chat_model, stream_chat,
+        fun(_Config, _Messages, _RawCb, Opts) ->
+            counters:add(CC, 1, 1),
+            Self ! {tools_sent, maps:get(tools, Opts, [])},
+            TokenCb = maps:get(on_llm_new_token, Opts),
+            N = counters:get(CC, 1),
+            case N of
+                3 ->
+                    TokenCb(<<"ok">>, #{}),
+                    {ok, beamai_chat_response:new(
+                        #{content => <<"ok">>, finish_reason => <<"stop">>})};
+                _ ->
+                    {ok, beamai_chat_response:new(
+                        #{content => null,
+                          tool_calls => [#{id => <<"fc", (integer_to_binary(N))/binary>>,
+                                           type => <<"function">>,
+                                           function => #{name => <<"pick_file">>,
+                                                         arguments => <<"{}">>}}],
+                          finish_reason => <<"tool_calls">>})}
+            end
+        end),
+    try
+        %% ① 首轮：调前端工具 → 暂停
+        Ev1 = run(input(Thread, [user_msg(<<"go">>)], Tools), plain_factory()),
+        [F1] = [E || E <- Ev1, maps:get(<<"type">>, E) =:= <<"RUN_FINISHED">>],
+        [I1] = maps:get(<<"interrupts">>, maps:get(<<"outcome">>, F1)),
+        ?assertEqual(<<"frontend-tool">>,
+                     maps:get(<<"kind">>, maps:get(<<"metadata">>, I1))),
+        ?assertEqual([<<"pick_file">>], spec_names(recv_tools())),
+        %% ② 续跑（带结果、工具照常声明）：第二轮还得调得到同一把工具
+        In2 = fe_input(Thread, #{<<"resume">> =>
+                                     [#{<<"interruptId">> => maps:get(<<"id">>, I1),
+                                        <<"status">> => <<"resolved">>,
+                                        <<"payload">> => #{<<"result">> => <<"第一轮"/utf8>>}}]}),
+        Ev2 = run(In2, plain_factory()),
+        [F2] = [E || E <- Ev2, maps:get(<<"type">>, E) =:= <<"RUN_FINISHED">>],
+        [I2] = maps:get(<<"interrupts">>, maps:get(<<"outcome">>, F2)),
+        ?assertEqual(<<"frontend-tool">>,
+                     maps:get(<<"kind">>, maps:get(<<"metadata">>, I2))),
+        ?assertEqual([<<"pick_file">>], spec_names(recv_tools())),
+        %% ③ 再续跑收尾
+        In3 = fe_input(Thread, #{<<"resume">> =>
+                                     [#{<<"interruptId">> => maps:get(<<"id">>, I2),
+                                        <<"status">> => <<"resolved">>,
+                                        <<"payload">> => #{<<"result">> => <<"第二轮"/utf8>>}}]}),
+        Ev3 = run(In3, plain_factory()),
+        ?assertEqual(<<"ok">>, result_content(Ev3)),
+        ?assertEqual(none, beamai_agui_thread:pending(Thread))
+    after
+        beamai_agui_thread:clear(Thread),
+        meck:unload(beamai_chat_model)
+    end.
+
+result_content(Events) ->
+    [Finished] = [E || E <- Events, maps:get(<<"type">>, E) =:= <<"RUN_FINISHED">>],
+    maps:get(<<"content">>, maps:get(<<"result">>, Finished)).
+
+fe_input(Thread, Extra) ->
+    {ok, Input} = beamai_agui_types:parse_run_input(
+                    maps:merge(#{<<"threadId">> => Thread,
+                                 <<"messages">> => [user_msg(<<"go">>)],
+                                 <<"tools">> => [fe_tool(<<"pick_file">>)]},
+                               Extra)),
+    Input.
