@@ -135,6 +135,9 @@ info_endpoint(#{port := Port}) ->
     ?assertEqual(true, maps:get(<<"streaming">>, maps:get(<<"transport">>, Caps))),
     ?assertEqual(true, maps:get(<<"clientProvided">>, maps:get(<<"tools">>, Caps))),
     ?assertEqual(true, maps:get(<<"deltas">>, maps:get(<<"state">>, Caps))),
+    %% 工具结果模态不在标准 AG-UI 类目里；custom 扩展给支持新协议的客户端
+    ?assertEqual([<<"image">>],
+                 maps:get(<<"toolResultModalities">>, maps:get(<<"custom">>, Caps))),
     %% 不谎报：三个插件位缺省全 false
     ?assertEqual(false, maps:get(<<"suggestions">>, Json)),
     ?assertEqual(false, maps:get(<<"openGenerativeUIEnabled">>, Json)),

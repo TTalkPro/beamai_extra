@@ -449,7 +449,14 @@ response_schema(frontend_tool) ->
           #{<<"result">> =>
                 #{<<"description">> =>
                       <<"The value this client-side tool returned. Execute the tool, "
-                        "then send its result back here.">>}},
+                        "then send its result back here.">>},
+          %% 可选多模态扩展：通用客户端没带时行为不变；带图客户端通过
+          %% /info 的 custom.toolResultModalities 先确认运行时支持。
+          <<"content">> =>
+              #{<<"type">> => <<"array">>, <<"items">> => #{<<"type">> => <<"object">>},
+                <<"description">> =>
+                      <<"Optional multimodal attachments returned with the tool "
+                        "result; AG-UI InputContent parts.">>}},
       <<"required">> => [<<"result">>]};
 response_schema(_) ->
     #{<<"type">> => <<"object">>,

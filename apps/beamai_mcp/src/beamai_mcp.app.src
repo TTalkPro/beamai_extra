@@ -1,6 +1,6 @@
 {application, beamai_mcp, [
     {description, "MCP (Model Context Protocol) Client and Server"},
-    {vsn, "3.1.0"},
+    {vsn, "3.2.0"},
     {registered, [
         beamai_mcp_sup,
         beamai_mcp_client_sup,

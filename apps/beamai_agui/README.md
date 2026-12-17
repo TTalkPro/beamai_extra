@@ -261,6 +261,7 @@ AG-UI threadId  ==  beamai conversation_id  ==  pause_store 的键
 | 谁触发 | 工厂声明的中断工具（有实现，等人点头） | `RunAgentInput.tools` 里的（服务端没实现） |
 | 客户端该回 | 一个**决定** | 这次调用的**结果** |
 | `responseSchema.required` | `["decision"]` | `["result"]` |
+| 可选多模态 | 不支持 | `payload.content`（AG-UI `InputContent`） |
 | `metadata.kind` | `"approval"` | `"frontend-tool"` |
 | `reason` | `需要审批: X` | `需要客户端执行并回传结果: X` |
 

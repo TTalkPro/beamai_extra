@@ -8,7 +8,7 @@ English | [中文](README.md)
 
 A high-performance AI Agent extension framework based on [BeamAI](https://github.com/TTalkPro/beamai), providing a complete Agent development toolkit.
 
-This project depends on the `v3.3.0` tag of the [BeamAI core library](https://github.com/TTalkPro/beamai) and includes the following extension features:
+This project depends on the `v3.4.0` tag of the [BeamAI core library](https://github.com/TTalkPro/beamai) and includes the following extension features:
 
 ## Features
 
@@ -33,7 +33,8 @@ This project depends on the `v3.3.0` tag of the [BeamAI core library](https://gi
   - Model Context Protocol integration (defaults to the `2026-07-28` modern era; legacy mode remains opt-in)
     - Foreign tool names are sanitized to the provider-legal form (`^[a-zA-Z0-9_-]{1,64}$`); the original name is kept in `metadata.mcp_name` and calls to the MCP server still use it
     - ⚠️ JSON Schema is approximated as the BeamAI parameter DSL (fixed atom keys / types); the original `input_schema` is still passed through and takes precedence for lenient validation. Unsupported keywords are omitted; do not treat the projection as a complete schema or security boundary
-  - Agent event-stream runtime: durable sessions, reconnects, state deltas, auth/rate limiting, and SubAgent lanes
+  - Agent event-stream runtime: durable sessions, reconnects, state deltas, auth/rate limiting, SubAgent lanes,
+    and explicit multimodal `content` for frontend tool results
 
 - **Security Extensions**: privacy masking and command sandboxing
   - Mask sensitive data before model calls and restore it in responses and streamed tokens
@@ -276,7 +277,7 @@ apps/
 ```
 
 **Dependency Notes:**
-- This project depends on the `v3.3.0` tag of [BeamAI](https://github.com/TTalkPro/beamai) via `rebar.config`
+- This project depends on the `v3.4.0` tag of [BeamAI](https://github.com/TTalkPro/beamai) via `rebar.config`
 - Core functionality (ChatClient, LLM, SimpleAgent) is provided by BeamAI
 - This project focuses on protocol support (A2A, MCP, AG-UI), the tool system, RAG features, privacy masking, and command sandboxing
 

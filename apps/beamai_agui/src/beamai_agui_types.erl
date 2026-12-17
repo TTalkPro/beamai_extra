@@ -461,15 +461,60 @@ resume_payload(Payload) when is_map(Payload) ->
     lists:foldl(fun({Wire, Key}, Acc) ->
         case maps:get(Wire, Payload, undefined) of
             undefined -> Acc;
+            Value when Key =:= content ->
+                case resume_media_content(Value) of
+                    undefined -> Acc;
+                    Parts -> Acc#{content => Parts}
+                end;
             Value -> Acc#{Key => Value}
         end
     end, #{}, [{<<"message">>, message}, {<<"args">>, args},
                %% 前端工具那条路的答复：这次调用**返回了什么**
                {<<"result">>, result},
                %% 审批那条路的答复：人做了什么**决定**
-               {<<"decision">>, decision}]);
+               {<<"decision">>, decision},
+               %% 显式多模态扩展：AG-UI InputContent → beamai 部件
+               {<<"content">>, content}]);
 resume_payload(_) ->
     #{}.
+
+%% @private AG-UI 的 `InputContent` 数组 → beamai 中立部件
+%%
+%% 没有 `content` / 不是数组时返回 undefined，调用方因此不放入 payload；
+%% 认不出的部件不猜，静默丢弃比把整条结果压成 JSON 字符串更可预测。
+resume_media_content(Parts) when is_list(Parts), Parts =/= [] ->
+    Converted = lists:filtermap(fun resume_media_part/1, Parts),
+    case Converted of
+        [] -> undefined;
+        _ -> Converted
+    end;
+resume_media_content(_) ->
+    undefined.
+
+resume_media_part(#{<<"type">> := <<"text">>, <<"text">> := T})
+    when is_binary(T) ->
+    {true, #{type => text, text => T}};
+resume_media_part(#{<<"type">> := <<"image">>, <<"source">> := Src})
+    when is_map(Src) ->
+    case media_source(Src) of
+        undefined -> false;
+        Source -> {true, #{type => image, source => Source}}
+    end;
+resume_media_part(#{<<"type">> := <<"image">>, <<"url">> := Url})
+    when is_binary(Url), Url =/= <<>> ->
+    {true, #{type => image, source => beamai_llm_media:url(Url)}};
+resume_media_part(_) ->
+    false.
+
+media_source(#{<<"type">> := <<"data">>, <<"value">> := Value} = Src)
+    when is_binary(Value) ->
+    MediaType = maps:get(<<"mimeType">>, Src, undefined),
+    beamai_llm_media:base64(MediaType, Value);
+media_source(#{<<"type">> := <<"url">>, <<"url">> := Url})
+    when is_binary(Url), Url =/= <<>> ->
+    beamai_llm_media:url(Url);
+media_source(_) ->
+    undefined.
 
 %% @private 前端回传的 tool 结果，或人直接回的一句话
 implicit_resume(Input, PendingToolCallId) ->

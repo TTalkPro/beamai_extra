@@ -1,6 +1,22 @@
 # Changelog
 
-## [Unreleased]
+## [3.2.0] - 2026-12-17
+
+### Added
+
+- **AG-UI 前端工具结果可带显式 `content`**（借鉴 clj-agent 1.2.0）：`resume[].payload.content`
+  接受 AG-UI `InputContent` 数组，`text` / `image`（data 或 URL source）会被转换成
+  beamai 中立部件并交给 agent 恢复路径；`result` 仍是文本结果。`/info` 的
+  `capabilities.custom.toolResultModalities` 声明当前支持 `["image"]`；前端工具
+  interrupt 的 `responseSchema.properties.content` 同步声明这一可选字段。
+
+### Changed
+
+- 上游 BeamAI 依赖升级到 `v3.4.0` tag（commit
+  `13654681b5b82152109376ec353ff754395fd464`），`beamai_core` / `beamai_llm` / `beamai_agent`
+  同步；`rebar.lock`、`scripts/check_dependency_lock.escript` 与依赖文档随之更新。上游恢复载荷
+  支持显式多模态 `content`，并新增可选 `beamai_filters:image_retention_filter`。
+- 本仓库各应用版本号与 relx release 版本统一升到 `3.2.0`。
 
 ## [3.1.0] - 2026-12-16
 

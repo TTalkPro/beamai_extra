@@ -132,8 +132,10 @@ AG-UI threadId  ==  beamai conversation_id  ==  pause_store 的键
 | 2 | `role=tool` 消息，`toolCallId` 对得上 | AG-UI 原生：前端工具执行完回传结果 |
 | 3 | 最后一条 `user` 消息 | 聊天式：agent 问、人直接回一句 |
 
-payload 的 binary 键转成上游要的 atom 键时**只认 `message` / `args`**：
-请求体是外部输入，拿它 `binary_to_atom` 等于给人一个撑爆原子表的口子。
+payload 的 binary 键转成上游要的 atom 键时**只认 `message` / `args` / `result` /
+`decision` / `content`**：请求体是外部输入，拿它 `binary_to_atom` 等于给人一个
+撑爆原子表的口子。`content` 是显式多模态扩展，`text` / `image` 会转成 beamai
+中立部件，认不出的部件丢弃而不是猜测。
 
 ### `TOOL_CALL_RESULT` 的两条来路（互斥）
 

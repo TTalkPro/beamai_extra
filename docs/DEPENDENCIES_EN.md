@@ -6,12 +6,16 @@ This document describes the runtime and application dependencies for the current
 
 ## Upstream BeamAI
 
-Upstream applications are fetched with `git_subdir`. `rebar.config` declares `{tag, "v3.3.0"}`;
+Upstream applications are fetched with `git_subdir`. `rebar.config` declares `{tag, "v3.4.0"}`;
 the committed `rebar.lock` is authoritative for builds. All three upstream applications currently resolve to:
 
 ```text
-203c85d4af3f51cdaed86bade1c492dc9376d9c8
+13654681b5b82152109376ec353ff754395fd464
 ```
+
+BeamAI v3.4.0 adds explicit multimodal `content` to agent resume payloads and the optional
+`beamai_filters:image_retention_filter` for controlling historical screenshot cost. `beamai_agui`
+exposes this over AG-UI `resume[].payload.content` and tool-result modality capability metadata.
 
 BeamAI v3.3.0 adds the built-in compaction memory provider
 (`beamai_memory_provider_compaction`) and renames the read-only seed provider to

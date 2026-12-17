@@ -6,12 +6,16 @@
 
 ## 上游 BeamAI
 
-上游依赖通过 `git_subdir` 引入，`rebar.config` 声明 `{tag, "v3.3.0"}`；
+上游依赖通过 `git_subdir` 引入，`rebar.config` 声明 `{tag, "v3.4.0"}`；
 实际构建以提交过的 `rebar.lock` 为准。当前三个上游应用都锁定在：
 
 ```text
-203c85d4af3f51cdaed86bade1c492dc9376d9c8
+13654681b5b82152109376ec353ff754395fd464
 ```
+
+v3.4.0 让 agent 恢复载荷支持显式多模态 `content`，并提供可选的
+`beamai_filters:image_retention_filter` 控制看图闭环的历史成本；`beamai_agui` 把这条能力
+接到 AG-UI `resume[].payload.content` 与工具结果模态能力声明上。
 
 v3.3.0 内置 `beamai_memory_provider_compaction` 压缩记忆 provider，并把只读种子 provider 规范命名为
 `beamai_memory_provider_seed`（旧名 `beamai_agent_seed_memory` 保留为 deprecated 别名）。

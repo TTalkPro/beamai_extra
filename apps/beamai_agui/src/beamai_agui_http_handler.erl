@@ -486,6 +486,8 @@ agent_name(Input, Config) ->
 %% - `state` —— `STATE_SNAPSHOT` 立基线 + `STATE_DELTA` 增量，两半都真有。
 agent_info(Id, Config) ->
     Descriptions = maps:get(descriptions, Config, #{}),
+    %% AG-UI 标准类目没有「工具结果模态」；显式放在 custom 扩展里。旧客户端
+    %% 读不到这格会按不能带图处理，只回文字，因此向后兼容。
     #{<<"name">> => Id,
       <<"className">> => <<"BeamAIAgent">>,
       <<"description">> => maps:get(Id, Descriptions, <<>>),
@@ -499,6 +501,7 @@ agent_info(Id, Config) ->
                            <<"parallelCalls">> => true},
           <<"reasoning">> => #{<<"supported">> => true, <<"streaming">> => true},
           <<"state">> => #{<<"snapshots">> => true, <<"deltas">> => true},
+          <<"custom">> => #{<<"toolResultModalities">> => [<<"image">>]},
           <<"multimodal">> => maps:get(multimodal, Config, no_multimodal())
       }}.
 

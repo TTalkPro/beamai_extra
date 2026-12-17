@@ -1,6 +1,6 @@
 {application, beamai_policy, [
     {description, "BeamAI Policy - Agent 上层运行策略：上下文压缩、工具结果截断、并发准入、审批策略、失败保护与死循环提醒"},
-    {vsn, "3.1.0"},
+    {vsn, "3.2.0"},
     {registered, []},
     %% beamai_core：filter 契约 / context / 工具；beamai_llm：摘要器调 chat model。
     %% 本应用无进程树：准入票据池、KV 表都由宿主按需启动、自己持有（同 beamai_privacy）。

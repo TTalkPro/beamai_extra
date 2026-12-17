@@ -160,6 +160,11 @@ full_round_trip() ->
                      maps:get(<<"name">>, maps:get(<<"pendingTool">>, Meta))),
         ?assertEqual([<<"result">>],
                      maps:get(<<"required">>, maps:get(<<"responseSchema">>, Interrupt))),
+        %% result 是文本答案；content 是可选显式多模态附件
+        ?assertMatch(#{<<"content">> :=
+                           #{<<"type">> := <<"array">>,
+                             <<"items">> := #{<<"type">> := <<"object">>}}},
+                     maps:get(<<"properties">>, maps:get(<<"responseSchema">>, Interrupt))),
 
         %% 前端执行完，把结果当 tool 消息送回来
         Reply = #{<<"role">> => <<"tool">>, <<"toolCallId">> => <<"fc1">>,

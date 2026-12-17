@@ -3,9 +3,9 @@
 
 main([LockFile]) ->
     Expected = #{
-        <<"beamai_core">> => "203c85d4af3f51cdaed86bade1c492dc9376d9c8",
-        <<"beamai_llm">> => "203c85d4af3f51cdaed86bade1c492dc9376d9c8",
-        <<"beamai_agent">> => "203c85d4af3f51cdaed86bade1c492dc9376d9c8"
+        <<"beamai_core">> => "13654681b5b82152109376ec353ff754395fd464",
+        <<"beamai_llm">> => "13654681b5b82152109376ec353ff754395fd464",
+        <<"beamai_agent">> => "13654681b5b82152109376ec353ff754395fd464"
     },
     case file:consult(LockFile) of
         {ok, Terms} ->

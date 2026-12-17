@@ -181,6 +181,35 @@ protocol_resume_string_payload_test() ->
     ?assertEqual({ok, <<"reply">>, #{message => <<"done">>}},
                  beamai_agui_types:resume_input(Input, <<"c1">>)).
 
+%% 前端工具结果可带显式 content；线上 AG-UI InputContent 翻成 beamai 中立部件
+protocol_resume_multimodal_content_test() ->
+    Parts = [#{<<"type">> => <<"image">>,
+               <<"source">> => #{<<"type">> => <<"data">>,
+                                 <<"value">> => <<"aW1n">>,
+                                 <<"mimeType">> => <<"image/png">>}}],
+    {ok, Input} = beamai_agui_types:parse_run_input(
+        resume_body_with([#{<<"interruptId">> => <<"c1">>,
+                            <<"status">> => <<"resolved">>,
+                            <<"payload">> => #{<<"result">> => <<"done">>,
+                                               <<"content">> => Parts}}])),
+    ?assertEqual({ok, <<"reply">>,
+                  #{result => <<"done">>,
+                    content => [#{type => image,
+                                  source => #{type => base64,
+                                              media_type => <<"image/png">>,
+                                              data => <<"aW1n">>}}]}},
+                 beamai_agui_types:resume_input(Input, <<"c1">>)).
+
+%% content 不是数组、或全部认不出时按没带处理，不伪造部件
+protocol_resume_bad_multimodal_content_test() ->
+    {ok, Input} = beamai_agui_types:parse_run_input(
+        resume_body_with([#{<<"interruptId">> => <<"c1">>,
+                            <<"status">> => <<"resolved">>,
+                            <<"payload">> => #{<<"result">> => <<"done">>,
+                                               <<"content">> => <<"oops">>}}])),
+    ?assertEqual({ok, <<"reply">>, #{result => <<"done">>}},
+                 beamai_agui_types:resume_input(Input, <<"c1">>)).
+
 %%====================================================================
 %% `context`：前端每轮重发的页面状态
 %%====================================================================

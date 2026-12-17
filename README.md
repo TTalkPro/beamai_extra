@@ -8,7 +8,7 @@
 
 基于 [BeamAI](https://github.com/TTalkPro/beamai) 的高性能 AI Agent 扩展框架，提供完整的 Agent 开发工具链。
 
-本项目依赖 [BeamAI 核心库](https://github.com/TTalkPro/beamai) 的 v3.3.0 tag，包含以下扩展功能：
+本项目依赖 [BeamAI 核心库](https://github.com/TTalkPro/beamai) 的 v3.4.0 tag，包含以下扩展功能：
 
 ## 特性
 
@@ -35,7 +35,8 @@
     - ⚠️ JSON Schema 会被近似转换成 BeamAI 参数 DSL（固定 atom 键 / 类型）；
       原始 `input_schema` 仍透传并优先用于 lenient 校验。未支持关键字会省略，
       不要把该投影当作完整 schema 或安全边界
-  - Agent 事件流运行时：会话持久化、断线重连、状态差分、认证与限流、SubAgent lane
+  - Agent 事件流运行时：会话持久化、断线重连、状态差分、认证与限流、SubAgent lane、
+    前端工具结果显式 `content` 多模态附件
 
 - **安全扩展**: 隐私脱敏与命令沙盒
   - 发给模型前脱敏，返回文本与流式 token 中还原敏感信息
@@ -278,7 +279,7 @@ apps/
 ```
 
 **依赖说明：**
-- 本项目通过 `rebar.config` 依赖 [BeamAI](https://github.com/TTalkPro/beamai) 的 v3.3.0 tag
+- 本项目通过 `rebar.config` 依赖 [BeamAI](https://github.com/TTalkPro/beamai) 的 v3.4.0 tag
 - 核心功能（ChatClient、LLM、SimpleAgent）由 BeamAI 提供
 - 本项目专注于协议支持（A2A、MCP、AG-UI）、工具系统和 RAG 功能
 

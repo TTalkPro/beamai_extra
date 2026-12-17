@@ -146,8 +146,11 @@ records were never written).
 | 3 | the last `user` message | chat style: the agent asked, the human just replies |
 
 When converting the payload's binary keys to the atom keys upstream expects, only
-**`message` and `args`** are accepted: the request body is external input, and running
-`binary_to_atom` on it would hand an attacker a way to blow up the atom table.
+**`message`, `args`, `result`, `decision`, and `content`** are accepted: the request
+body is external input, and running `binary_to_atom` on it would hand an attacker a way
+to blow up the atom table. `content` is the explicit multimodal extension; `text` and
+`image` are converted to BeamAI neutral parts, while unrecognized parts are dropped
+rather than guessed.
 
 ### Two sources for `TOOL_CALL_RESULT` (mutually exclusive)
 
